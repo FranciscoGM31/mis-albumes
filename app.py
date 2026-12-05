@@ -1,6 +1,7 @@
 import html
 import json
 import random
+from urllib.parse import quote_plus
 from pathlib import Path
 
 import pandas as pd
@@ -33,6 +34,7 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .chip{display:inline-block;padding:2px 9px;border-radius:8px;font-size:.75rem;margin:0 5px 5px 0;background:#262a33;color:#d5d9e0}
 .tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.68rem;margin:0 5px 4px 0;background:rgba(30,215,96,.14);color:#7dffa8;font-weight:600;letter-spacing:.3px}
 .tag.b{background:rgba(255,193,7,.18);color:#ffd54f}
+.tag.ini{background:rgba(160,120,255,.2);color:#c9b3ff}
 .tag.ok{background:#1ED760;color:#04210f}
 .fila{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:1px solid #262a33}
 .fila .n{width:28px;font-weight:800;text-align:right;color:#1ED760;flex:none}
@@ -88,14 +90,18 @@ def leer_estado():
             texto = archivo["content"] if archivo else ""
         else:
             texto = ARCHIVO_LOCAL.read_text(encoding="utf-8") if ARCHIVO_LOCAL.exists() else ""
-        return json.loads(texto).get("escuchados") if texto.strip() else None
+        return json.loads(texto) if texto.strip() else None
     except Exception as e:
         st.error(f"No pude leer tu progreso guardado: {e}")
         st.stop()
 
 
-def guardar_estado(ids):
-    contenido = json.dumps({"escuchados": sorted(int(i) for i in ids)})
+def guardar_estado(est):
+    contenido = json.dumps({
+        "escuchados": sorted(int(i) for i in est["escuchados"]),
+        "quitados": sorted(int(i) for i in est["quitados"]),
+        "portadas": {str(k): v for k, v in est["portadas"].items()},
+    })
     try:
         g = _gist()
         if g:
@@ -120,23 +126,55 @@ def cargar_datos():
 
 base = cargar_datos()
 
-if "escuchados" not in st.session_state:
-    guardado = leer_estado()
-    if guardado is None:   # primera vez: parte de lo que ya tenías marcado en el Excel
-        guardado = base.loc[base["escuchado_excel"], "id"].tolist()
-        guardar_estado(guardado)
-    st.session_state["escuchados"] = set(int(i) for i in guardado)
+if "estado" not in st.session_state:
+    g = leer_estado() or {}
+    st.session_state["estado"] = {
+        "escuchados": set(int(i) for i in g.get("escuchados", [])),
+        "quitados": set(int(i) for i in g.get("quitados", [])),
+        "portadas": {int(k): v for k, v in g.get("portadas", {}).items()},
+    }
+
+IDS_EXCEL = set(base.loc[base["escuchado_excel"], "id"])   # los que ya dicen "Escuchado" en tu Excel
+
+
+def escuchados_efectivos():
+    e = st.session_state["estado"]
+    return (IDS_EXCEL | e["escuchados"]) - e["quitados"]
 
 
 def alternar(album_id):
-    s = st.session_state["escuchados"]
-    s.symmetric_difference_update({album_id})
-    guardar_estado(s)
+    e = st.session_state["estado"]
+    if album_id in escuchados_efectivos():
+        e["escuchados"].discard(album_id)
+        e["quitados"].add(album_id)
+    else:
+        e["quitados"].discard(album_id)
+        e["escuchados"].add(album_id)
+    guardar_estado(e)
+
+
+def guardar_portada(album_id):
+    url = st.session_state.get(f"u{album_id}", "").strip()
+    if not url.lower().startswith("http"):
+        st.toast("El link debe empezar con http", icon="⚠️")
+        return
+    st.session_state["estado"]["portadas"][album_id] = url
+    guardar_estado(st.session_state["estado"])
+    st.toast("Portada guardada", icon="🖼️")
+
+
+def quitar_portada(album_id):
+    st.session_state["estado"]["portadas"].pop(album_id, None)
+    st.session_state[f"u{album_id}"] = ""
+    guardar_estado(st.session_state["estado"])
 
 
 # ───────────────────────── Datos derivados ─────────────────────────
 df = base.copy()
-df["escuchado"] = df["id"].isin(st.session_state["escuchados"])
+df["escuchado"] = df["id"].isin(escuchados_efectivos())
+_man = st.session_state["estado"]["portadas"]
+df["portada_manual"] = df["id"].isin(_man.keys())
+df["portada"] = [_man.get(i) or p for i, p in zip(df["id"], df["portada"])]
 con_escuchado = set(df.loc[df["escuchado"], "artista"])
 df["iniciado"] = (df["artista_iniciado"] == "INICIADO") | df["artista"].isin(con_escuchado)
 
@@ -264,6 +302,8 @@ def tarjeta(r):
     tags = f'<span class="tag">{esc(r.genero)}</span><span class="tag">{esc(r.idioma)}</span><span class="tag">{esc(r.rango)}</span>'
     if r.bolded_album == "BOLDED":
         tags += '<span class="tag b">★ BOLDED</span>'
+    if r.iniciado:
+        tags += '<span class="tag ini">🎤 ARTISTA INICIADO</span>'
     if r.escuchado:
         tags += '<span class="tag ok">✓ ESCUCHADO</span>'
     st.markdown(
@@ -284,7 +324,7 @@ def fila(n, url, titulo, sub, valor):
     )
 
 
-tab_lista, tab_tops, tab_prog = st.tabs(["📋 Lista", "🏆 Tops", "📊 Progreso"])
+tab_lista, tab_tops, tab_prog, tab_port = st.tabs(["📋 Lista", "🏆 Tops", "📊 Progreso", "🖼️ Portadas"])
 
 # ───────────────────────── Lista ─────────────────────────
 with tab_lista:
@@ -401,3 +441,40 @@ with tab_prog:
     st.divider()
     lista = df.loc[df["escuchado"], ["artista", "album", "anio", "rating"]].sort_values(["artista", "anio"])
     st.download_button("⬇️ Respaldo de escuchados (CSV)", lista.to_csv(index=False).encode("utf-8"), "escuchados.csv", "text/csv")
+
+
+# ───────────────────────── Portadas manuales ─────────────────────────
+with tab_port:
+    sin = df[df["portada"] == ""]
+    st.markdown(f"**{len(sin)}** álbumes sin portada de {len(df)} · {int(df['portada_manual'].sum())} puestas a mano")
+    st.caption("Busca la imagen, copia su dirección (en el celular: mantén presionada la imagen → «Copiar dirección de la imagen») y pégala abajo.")
+    modo = st.radio("Mostrar", ["Solo sin portada", "Todos (para corregir)"], horizontal=True, key="p_modo")
+    q = st.text_input("Buscar artista o álbum", key="p_q")
+    lp = sin if modo.startswith("Solo") else df
+    if q.strip():
+        t = q.strip().lower()
+        lp = lp[lp["artista"].str.lower().str.contains(t, regex=False) | lp["album"].str.lower().str.contains(t, regex=False)]
+    lp = lp.sort_values(["artista", "anio", "id"])
+    PP = 10
+    paginas_p = max(1, -(-len(lp) // PP))
+    pag = st.number_input("Página", 1, paginas_p, 1, key="p_pag") if paginas_p > 1 else 1
+    for r in lp.iloc[(pag - 1) * PP : pag * PP].itertuples():
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="cd">{img(r.portada)}<div><div class="t">{esc(r.album)}</div>'
+                f'<div class="a">{esc(r.artista)} · {r.anio}</div></div></div>',
+                unsafe_allow_html=True,
+            )
+            st.link_button(
+                "🔍 Buscar portada en Google",
+                "https://www.google.com/search?tbm=isch&q=" + quote_plus(f"{r.artista} {r.album} album cover"),
+            )
+            if f"u{r.id}" not in st.session_state:
+                st.session_state[f"u{r.id}"] = _man.get(r.id, "")
+            st.text_input("Link de la imagen", key=f"u{r.id}", placeholder="https://…")
+            with st.container(horizontal=True):
+                st.button("💾 Guardar", key=f"g{r.id}", on_click=guardar_portada, args=(r.id,), type="primary")
+                if r.portada_manual:
+                    st.button("🗑️ Quitar la mía", key=f"q{r.id}", on_click=quitar_portada, args=(r.id,))
+    st.divider()
+    st.download_button("⬇️ Lista de álbumes sin portada (CSV)", sin[["id", "artista", "album", "anio"]].to_csv(index=False).encode("utf-8"), "sin_portada.csv", "text/csv")
