@@ -101,6 +101,7 @@ def guardar_estado(est):
         "escuchados": sorted(int(i) for i in est["escuchados"]),
         "quitados": sorted(int(i) for i in est["quitados"]),
         "portadas": {str(k): v for k, v in est["portadas"].items()},
+        "ediciones": {str(k): v for k, v in est["ediciones"].items()},
     })
     try:
         g = _gist()
@@ -132,6 +133,7 @@ if "estado" not in st.session_state:
         "escuchados": set(int(i) for i in g.get("escuchados", [])),
         "quitados": set(int(i) for i in g.get("quitados", [])),
         "portadas": {int(k): v for k, v in g.get("portadas", {}).items()},
+        "ediciones": {int(k): v for k, v in g.get("ediciones", {}).items()},
     }
 
 IDS_EXCEL = set(base.loc[base["escuchado_excel"], "id"])   # los que ya dicen "Escuchado" en tu Excel
@@ -153,14 +155,33 @@ def alternar(album_id):
     guardar_estado(e)
 
 
-def guardar_portada(album_id):
-    url = st.session_state.get(f"u{album_id}", "").strip()
-    if not url.lower().startswith("http"):
-        st.toast("El link debe empezar con http", icon="⚠️")
+ORIG = base.set_index("id")[["artista", "album", "anio"]].to_dict("index")   # valores originales del Excel
+
+
+def guardar_correccion(album_id):
+    S = st.session_state
+    est = S["estado"]
+    artista, album = S[f"ea{album_id}"].strip(), S[f"eb{album_id}"].strip()
+    anio = int(S[f"ey{album_id}"])
+    url = S.get(f"u{album_id}", "").strip()
+    if not artista or not album:
+        st.toast("El artista y el álbum no pueden quedar vacíos", icon="⚠️")
         return
-    st.session_state["estado"]["portadas"][album_id] = url
-    guardar_estado(st.session_state["estado"])
-    st.toast("Portada guardada", icon="🖼️")
+    if url and not url.lower().startswith("http"):
+        st.toast("El link de la portada debe empezar con http", icon="⚠️")
+        return
+    nuevo = {"artista": artista, "album": album, "anio": anio}
+    if nuevo == ORIG[album_id]:
+        est["ediciones"].pop(album_id, None)
+    else:
+        est["ediciones"][album_id] = nuevo
+    if url:
+        est["portadas"][album_id] = url
+    else:
+        est["portadas"].pop(album_id, None)
+    S.pop("f_anio", None)   # por si el rango de años cambió
+    guardar_estado(est)
+    st.toast("Guardado", icon="✅")
 
 
 def quitar_portada(album_id):
@@ -169,8 +190,22 @@ def quitar_portada(album_id):
     guardar_estado(st.session_state["estado"])
 
 
+def restaurar_original(album_id):
+    S = st.session_state
+    S["estado"]["ediciones"].pop(album_id, None)
+    o = ORIG[album_id]
+    S[f"ea{album_id}"], S[f"eb{album_id}"], S[f"ey{album_id}"] = o["artista"], o["album"], int(o["anio"])
+    S.pop("f_anio", None)
+    guardar_estado(S["estado"])
+
+
 # ───────────────────────── Datos derivados ─────────────────────────
 df = base.copy()
+for _i, _e in st.session_state["estado"]["ediciones"].items():
+    for _c, _v in _e.items():
+        df.loc[df["id"] == _i, _c] = _v
+df["anio"] = df["anio"].astype(int)
+df["editado"] = df["id"].isin(st.session_state["estado"]["ediciones"].keys())
 df["escuchado"] = df["id"].isin(escuchados_efectivos())
 _man = st.session_state["estado"]["portadas"]
 df["portada_manual"] = df["id"].isin(_man.keys())
@@ -324,7 +359,7 @@ def fila(n, url, titulo, sub, valor):
     )
 
 
-tab_lista, tab_tops, tab_prog, tab_port = st.tabs(["📋 Lista", "🏆 Tops", "📊 Progreso", "🖼️ Portadas"])
+tab_lista, tab_tops, tab_prog, tab_port = st.tabs(["📋 Lista", "🏆 Tops", "📊 Progreso", "🛠️ Corregir"])
 
 # ───────────────────────── Lista ─────────────────────────
 with tab_lista:
@@ -443,12 +478,16 @@ with tab_prog:
     st.download_button("⬇️ Respaldo de escuchados (CSV)", lista.to_csv(index=False).encode("utf-8"), "escuchados.csv", "text/csv")
 
 
-# ───────────────────────── Portadas manuales ─────────────────────────
+# ───────────────────────── Corregir (portada, artista, álbum, año) ─────────────────────────
 with tab_port:
     sin = df[df["portada"] == ""]
-    st.markdown(f"**{len(sin)}** álbumes sin portada de {len(df)} · {int(df['portada_manual'].sum())} puestas a mano")
-    st.caption("Busca la imagen, copia su dirección (en el celular: mantén presionada la imagen → «Copiar dirección de la imagen») y pégala abajo.")
-    modo = st.radio("Mostrar", ["Solo sin portada", "Todos (para corregir)"], horizontal=True, key="p_modo")
+    st.markdown(
+        f"**{len(sin)}** álbumes sin portada de {len(df)} · {int(df['portada_manual'].sum())} portadas puestas a mano · "
+        f"{int(df['editado'].sum())} álbumes con datos corregidos"
+    )
+    st.caption("Aquí puedes cambiar el artista, el álbum, el año y la portada. Para la portada: busca la imagen, copia su dirección "
+               "(en el celular, mantén presionada la imagen → «Copiar dirección de la imagen») y pégala abajo.")
+    modo = st.radio("Mostrar", ["Solo sin portada", "Todos"], horizontal=True, key="p_modo")
     q = st.text_input("Buscar artista o álbum", key="p_q")
     lp = sin if modo.startswith("Solo") else df
     if q.strip():
@@ -465,16 +504,27 @@ with tab_port:
                 f'<div class="a">{esc(r.artista)} · {r.anio}</div></div></div>',
                 unsafe_allow_html=True,
             )
+            if r.editado:
+                o = ORIG[r.id]
+                st.caption(f"Original en el Excel: {o['artista']} — {o['album']} ({o['anio']})")
+            for k, valor in (("ea", r.artista), ("eb", r.album), ("ey", int(r.anio))):
+                if f"{k}{r.id}" not in st.session_state:
+                    st.session_state[f"{k}{r.id}"] = valor
+            st.text_input("Artista", key=f"ea{r.id}")
+            st.text_input("Álbum", key=f"eb{r.id}")
+            st.number_input("Año", min_value=1000, max_value=2100, step=1, key=f"ey{r.id}")
             st.link_button(
                 "🔍 Buscar portada en Google",
                 "https://www.google.com/search?tbm=isch&q=" + quote_plus(f"{r.artista} {r.album} album cover"),
             )
             if f"u{r.id}" not in st.session_state:
                 st.session_state[f"u{r.id}"] = _man.get(r.id, "")
-            st.text_input("Link de la imagen", key=f"u{r.id}", placeholder="https://…")
+            st.text_input("Link de la imagen (portada)", key=f"u{r.id}", placeholder="https://…")
             with st.container(horizontal=True):
-                st.button("💾 Guardar", key=f"g{r.id}", on_click=guardar_portada, args=(r.id,), type="primary")
+                st.button("💾 Guardar", key=f"g{r.id}", on_click=guardar_correccion, args=(r.id,), type="primary")
                 if r.portada_manual:
-                    st.button("🗑️ Quitar la mía", key=f"q{r.id}", on_click=quitar_portada, args=(r.id,))
+                    st.button("🗑️ Quitar mi portada", key=f"q{r.id}", on_click=quitar_portada, args=(r.id,))
+                if r.editado:
+                    st.button("↩️ Restaurar datos originales", key=f"r{r.id}", on_click=restaurar_original, args=(r.id,))
     st.divider()
     st.download_button("⬇️ Lista de álbumes sin portada (CSV)", sin[["id", "artista", "album", "anio"]].to_csv(index=False).encode("utf-8"), "sin_portada.csv", "text/csv")
