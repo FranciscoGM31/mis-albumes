@@ -1,5 +1,11 @@
+import hmac
+import re
+import time
 import html
+import io
 import json
+import unicodedata
+from difflib import SequenceMatcher
 import random
 from urllib.parse import quote_plus
 from pathlib import Path
@@ -57,6 +63,7 @@ def _secreto(nombre):
         return None
 
 
+CLAVE_ELIM = _secreto("CLAVE_ELIMINAR") or _secreto("APP_PASSWORD")
 clave = _secreto("APP_PASSWORD")
 if clave and not st.session_state.get("autenticado"):
     st.title("🎧 Mis álbumes")
@@ -88,6 +95,8 @@ def leer_estado():
             r.raise_for_status()
             archivo = r.json()["files"].get(ARCHIVO_GIST)
             texto = archivo["content"] if archivo else ""
+            if archivo and archivo.get("truncated"):
+                texto = requests.get(archivo["raw_url"], headers=h, timeout=20).text
         else:
             texto = ARCHIVO_LOCAL.read_text(encoding="utf-8") if ARCHIVO_LOCAL.exists() else ""
         return json.loads(texto) if texto.strip() else None
@@ -102,6 +111,9 @@ def guardar_estado(est):
         "quitados": sorted(int(i) for i in est["quitados"]),
         "portadas": {str(k): v for k, v in est["portadas"].items()},
         "ediciones": {str(k): v for k, v in est["ediciones"].items()},
+        "eliminados": sorted(int(i) for i in est["eliminados"]),
+        "agregados": {str(k): v for k, v in est["agregados"].items()},
+        "listas": est["listas"],
     })
     try:
         g = _gist()
@@ -134,6 +146,9 @@ if "estado" not in st.session_state:
         "quitados": set(int(i) for i in g.get("quitados", [])),
         "portadas": {int(k): v for k, v in g.get("portadas", {}).items()},
         "ediciones": {int(k): v for k, v in g.get("ediciones", {}).items()},
+        "eliminados": set(int(i) for i in g.get("eliminados", [])),
+        "agregados": {int(k): v for k, v in g.get("agregados", {}).items()},
+        "listas": g.get("listas", {}),
     }
 
 IDS_EXCEL = set(base.loc[base["escuchado_excel"], "id"])   # los que ya dicen "Escuchado" en tu Excel
@@ -155,7 +170,43 @@ def alternar(album_id):
     guardar_estado(e)
 
 
-ORIG = base.set_index("id")[["artista", "album", "anio"]].to_dict("index")   # valores originales del Excel
+ORIG_BASE = base.set_index("id")[["artista", "album", "anio"]].to_dict("index")   # valores originales del Excel
+
+
+def original(album_id):
+    ag = st.session_state["estado"]["agregados"]
+    if album_id in ag:
+        r = ag[album_id]
+        return {"artista": r["artista"], "album": r["album"], "anio": int(r["anio"])}
+    return ORIG_BASE[album_id]
+
+
+def decada_de(anio):
+    d = int(anio) // 10 * 10
+    return f"{d}-{d + 9}"
+
+
+def rango_de(minutos):
+    for tope, nombre in [(29, "Compacto"), (40, "Intermedio"), (50, "Regular"), (60, "Extenso"), (80, "Prolongado"), (120, "Evolucionado")]:
+        if minutos <= tope:
+            return nombre
+    return "Monumental"
+
+
+def eliminar_album(album_id):
+    S = st.session_state
+    if not CLAVE_ELIM or not hmac.compare_digest(str(S.get(f"pw{album_id}", "")), str(CLAVE_ELIM)):
+        st.toast("Contraseña incorrecta", icon="🔒")
+        return
+    S["estado"]["eliminados"].add(album_id)
+    S.pop(f"pw{album_id}", None)
+    guardar_estado(S["estado"])
+    st.toast("Álbum eliminado (puedes recuperarlo en la Papelera)", icon="🗑️")
+
+
+def restaurar_eliminado(album_id):
+    st.session_state["estado"]["eliminados"].discard(album_id)
+    guardar_estado(st.session_state["estado"])
 
 
 def guardar_correccion(album_id):
@@ -171,7 +222,7 @@ def guardar_correccion(album_id):
         st.toast("El link de la portada debe empezar con http", icon="⚠️")
         return
     nuevo = {"artista": artista, "album": album, "anio": anio}
-    if nuevo == ORIG[album_id]:
+    if nuevo == original(album_id):
         est["ediciones"].pop(album_id, None)
     else:
         est["ediciones"][album_id] = nuevo
@@ -193,23 +244,35 @@ def quitar_portada(album_id):
 def restaurar_original(album_id):
     S = st.session_state
     S["estado"]["ediciones"].pop(album_id, None)
-    o = ORIG[album_id]
+    o = original(album_id)
     S[f"ea{album_id}"], S[f"eb{album_id}"], S[f"ey{album_id}"] = o["artista"], o["album"], int(o["anio"])
     S.pop("f_anio", None)
     guardar_estado(S["estado"])
 
 
 # ───────────────────────── Datos derivados ─────────────────────────
-df = base.copy()
-for _i, _e in st.session_state["estado"]["ediciones"].items():
+_est = st.session_state["estado"]
+if _est["agregados"]:
+    todos = pd.concat([base, pd.DataFrame(list(_est["agregados"].values()))], ignore_index=True)
+else:
+    todos = base.copy()
+for _i, _e in _est["ediciones"].items():
     for _c, _v in _e.items():
-        df.loc[df["id"] == _i, _c] = _v
-df["anio"] = df["anio"].astype(int)
-df["editado"] = df["id"].isin(st.session_state["estado"]["ediciones"].keys())
-df["escuchado"] = df["id"].isin(escuchados_efectivos())
-_man = st.session_state["estado"]["portadas"]
-df["portada_manual"] = df["id"].isin(_man.keys())
-df["portada"] = [_man.get(i) or p for i, p in zip(df["id"], df["portada"])]
+        todos.loc[todos["id"] == _i, _c] = _v
+todos["anio"] = todos["anio"].astype(int)
+todos["minutos"] = todos["minutos"].astype(int)
+todos["num_ratings"] = todos["num_ratings"].astype(int)
+todos["rating"] = todos["rating"].astype(float)
+_ed = todos["id"].isin(_est["ediciones"].keys())
+todos.loc[_ed, "decada"] = todos.loc[_ed, "anio"].map(decada_de)
+todos["editado"] = _ed
+todos["escuchado"] = todos["id"].isin(escuchados_efectivos())
+_man = _est["portadas"]
+todos["portada_manual"] = todos["id"].isin(_man.keys())
+todos["portada"] = [_man.get(i) or p for i, p in zip(todos["id"], todos["portada"])]
+_el = todos["id"].isin(_est["eliminados"])
+papelera = todos[_el]
+df = todos[~_el].copy()
 con_escuchado = set(df.loc[df["escuchado"], "artista"])
 df["iniciado"] = (df["artista_iniciado"] == "INICIADO") | df["artista"].isin(con_escuchado)
 
@@ -247,13 +310,60 @@ def opciones(col):
     return sorted(df[col].dropna().unique())
 
 
+_R = ["Compacto", "Intermedio", "Regular", "Extenso", "Prolongado", "Evolucionado", "Monumental"]
+RANGOS = _R + [x for x in sorted(df["rango"].dropna().unique()) if x not in _R]
+
+
+def guardar_lista():
+    S = st.session_state
+    nombre = S.get("lista_nombre", "").strip()
+    if not nombre:
+        st.toast("Ponle un nombre a la lista", icon="⚠️")
+        return
+    filtros = {}
+    for k, d in DEFAULTS.items():
+        if k == "f_estado":
+            continue
+        val = S.get(k, d)
+        if isinstance(val, (list, tuple)):
+            val, d = list(val), list(d)
+        if val != d:
+            filtros[k] = val
+    if not filtros:
+        st.toast("Primero elige algún filtro", icon="⚠️")
+        return
+    S["estado"]["listas"][nombre] = {
+        "descripcion": S.get("lista_desc", "").strip(),
+        "filtros": filtros,
+        "orden": [S.get("o_campo", "Rating"), S.get("o_dir", "Descendente")],
+    }
+    guardar_estado(S["estado"])
+    S["lista_nombre"], S["lista_desc"] = "", ""
+    st.toast(f"Lista «{nombre}» guardada", icon="📚")
+
+
+def eliminar_lista(nombre):
+    st.session_state["estado"]["listas"].pop(nombre, None)
+    guardar_estado(st.session_state["estado"])
+
+
+def cargar_lista_en_panel(nombre):
+    S = st.session_state
+    L = S["estado"]["listas"][nombre]
+    limpiar_filtros()
+    for k, val in L["filtros"].items():
+        S[k] = tuple(val) if k in ("f_anio", "f_rating", "f_min") else val
+    S["o_campo"], S["o_dir"] = L.get("orden", ["Rating", "Descendente"])
+    st.toast("Filtros cargados. Ve a la pestaña 📋 Lista", icon="🎛️")
+
+
 with st.expander("🔎 Filtros y orden", expanded=False):
     st.text_input("Buscar artista o álbum", key="f_texto")
     st.radio("Estado", ["Por escuchar", "Escuchados", "Todos"], key="f_estado", horizontal=True)
     st.multiselect("Género", opciones("genero"), key="f_genero")
     st.multiselect("Década", opciones("decada"), key="f_decada")
     st.multiselect("Idioma", opciones("idioma"), key="f_idioma")
-    st.multiselect("Duración (rango)", ["Compacto", "Regular", "Intermedio", "Prolongado", "Extenso", "Evolucionado", "Monumental"], key="f_rango")
+    st.multiselect("Duración (rango)", RANGOS, key="f_rango")
     st.multiselect("Artista", opciones("artista"), key="f_artista")
     st.selectbox("Álbum bolded", ["Todos", "Solo BOLDED", "Solo NORMAL"], key="f_bold_alb")
     st.selectbox("Artista bolded", ["Todos", "Solo BOLDED", "Solo NORMAL"], key="f_bold_art")
@@ -279,6 +389,12 @@ with st.expander("🔎 Filtros y orden", expanded=False):
         if st.button("🎲 Mezclar de nuevo"):
             st.session_state["semilla"] = random.randint(0, 10**9)
     st.button("Limpiar filtros", on_click=limpiar_filtros)
+    st.divider()
+    st.markdown("**📚 Guardar estos filtros como lista**")
+    st.text_input("Nombre de la lista", key="lista_nombre")
+    st.text_area("Descripción (opcional)", key="lista_desc", height=70)
+    st.button("💾 Guardar como lista", on_click=guardar_lista)
+    st.caption("La lista se actualiza sola: si agregas álbumes que cumplan estos filtros, aparecen en ella.")
 
 S = st.session_state
 
@@ -287,39 +403,43 @@ def v(k):
     return S.get(k, DEFAULTS.get(k))
 
 
-def mascara(ignorar_estado=False):
+def mascara(g=None, ignorar_estado=False):
+    g = g or v
     mk = pd.Series(True, index=df.index)
-    if v("f_texto").strip():
-        t = v("f_texto").strip().lower()
+    if g("f_texto").strip():
+        t = g("f_texto").strip().lower()
         mk &= df["artista"].str.lower().str.contains(t, regex=False) | df["album"].str.lower().str.contains(t, regex=False)
     if not ignorar_estado:
-        if v("f_estado") == "Por escuchar":
+        if g("f_estado") == "Por escuchar":
             mk &= ~df["escuchado"]
-        elif v("f_estado") == "Escuchados":
+        elif g("f_estado") == "Escuchados":
             mk &= df["escuchado"]
     for clave_f, col in [("f_genero", "genero"), ("f_decada", "decada"), ("f_idioma", "idioma"), ("f_rango", "rango"), ("f_artista", "artista")]:
-        if v(clave_f):
-            mk &= df[col].isin(v(clave_f))
-    if v("f_bold_alb") != "Todos":
-        mk &= df["bolded_album"] == ("BOLDED" if "BOLDED" in v("f_bold_alb") else "NORMAL")
-    if v("f_bold_art") != "Todos":
-        mk &= df["bolded_artista"] == ("BOLDED" if "BOLDED" in v("f_bold_art") else "NORMAL")
-    if v("f_inic") != "Todos":
-        mk &= df["iniciado"] == (v("f_inic") == "Solo iniciados")
-    a0, a1 = v("f_anio"); r0, r1 = v("f_rating"); n0, n1 = v("f_min")
+        if g(clave_f):
+            mk &= df[col].isin(g(clave_f))
+    if g("f_bold_alb") != "Todos":
+        mk &= df["bolded_album"] == ("BOLDED" if "BOLDED" in g("f_bold_alb") else "NORMAL")
+    if g("f_bold_art") != "Todos":
+        mk &= df["bolded_artista"] == ("BOLDED" if "BOLDED" in g("f_bold_art") else "NORMAL")
+    if g("f_inic") != "Todos":
+        mk &= df["iniciado"] == (g("f_inic") == "Solo iniciados")
+    a0, a1 = g("f_anio"); r0, r1 = g("f_rating"); n0, n1 = g("f_min")
     mk &= df["anio"].between(a0, a1) & df["rating"].between(r0, r1) & df["minutos"].between(n0, n1)
-    mk &= df["num_ratings"] >= v("f_nr")
+    mk &= df["num_ratings"] >= g("f_nr")
     return mk
 
 
 m = mascara()
 f = df[m]
 
-campo, ascendente = ORDENES[S.get("o_campo", "Rating")], S.get("o_dir", "Descendente") == "Ascendente"
-if campo is None:
-    f = f.sample(frac=1, random_state=S.get("semilla", 1))
-else:
-    f = f.sort_values([campo, "id"], ascending=[ascendente, True], kind="stable")
+def ordenar(frame, etiqueta, direccion):
+    campo = ORDENES.get(etiqueta, "rating")
+    if campo is None:
+        return frame.sample(frac=1, random_state=S.get("semilla", 1))
+    return frame.sort_values([campo, "id"], ascending=[direccion == "Ascendente", True], kind="stable")
+
+
+f = ordenar(f, S.get("o_campo", "Rating"), S.get("o_dir", "Descendente"))
 
 
 # ───────────────────────── Piezas de UI ─────────────────────────
@@ -359,42 +479,106 @@ def fila(n, url, titulo, sub, valor):
     )
 
 
-tab_lista, tab_tops, tab_prog, tab_port = st.tabs(["📋 Lista", "🏆 Tops", "📊 Progreso", "🛠️ Corregir"])
+tab_lista, tab_listas, tab_tops, tab_prog, tab_port, tab_add = st.tabs(
+    ["📋 Lista", "📚 Listas", "🏆 Tops", "📊 Progreso", "🛠️ Corregir", "➕ Agregar"]
+)
 
-# ───────────────────────── Lista ─────────────────────────
-with tab_lista:
-    firma = (len(f), tuple(f["id"].head(5)), S.get("o_campo"), S.get("o_dir"))
-    if S.get("_firma") != firma:
-        S["_firma"], S["pagina"] = firma, 1
-    paginas = max(1, -(-len(f) // POR_PAGINA))
-    S["pagina"] = min(S.get("pagina", 1), paginas)
+
+def mostrar_albumes(frame, pref, firma_extra=""):
+    firma = (len(frame), tuple(frame["id"].head(5)), firma_extra)
+    if S.get(f"_firma{pref}") != firma:
+        S[f"_firma{pref}"], S[f"pagina{pref}"] = firma, 1
+    paginas = max(1, -(-len(frame) // POR_PAGINA))
+    S[f"pagina{pref}"] = min(S.get(f"pagina{pref}", 1), paginas)
 
     def ir(delta):
-        S["pagina"] = min(max(1, S["pagina"] + delta), paginas)
+        S[f"pagina{pref}"] = min(max(1, S[f"pagina{pref}"] + delta), paginas)
 
     def nav(sufijo):
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.button("◀", key=f"prev{sufijo}", on_click=ir, args=(-1,), disabled=S["pagina"] <= 1)
-            st.markdown(f"**Pág. {S['pagina']} / {paginas}** · {len(f)} álbumes")
-            st.button("▶", key=f"next{sufijo}", on_click=ir, args=(1,), disabled=S["pagina"] >= paginas)
+            st.button("◀", key=f"prev{pref}{sufijo}", on_click=ir, args=(-1,), disabled=S[f"pagina{pref}"] <= 1)
+            st.markdown(f"**Pág. {S[f'pagina{pref}']} / {paginas}** · {len(frame)} álbumes")
+            st.button("▶", key=f"next{pref}{sufijo}", on_click=ir, args=(1,), disabled=S[f"pagina{pref}"] >= paginas)
 
-    if f.empty:
+    if frame.empty:
         st.info("Ningún álbum cumple esos filtros.")
+        return
+    nav("_top")
+    ini = (S[f"pagina{pref}"] - 1) * POR_PAGINA
+    for r in frame.iloc[ini : ini + POR_PAGINA].itertuples():
+        with st.container(border=True):
+            tarjeta(r)
+            st.button(
+                "↩️ Quitar de escuchados" if r.escuchado else "✅ Marcar como escuchado",
+                key=f"b{pref}{r.id}",
+                on_click=alternar,
+                args=(r.id,),
+                type="secondary" if r.escuchado else "primary",
+                width="stretch",
+            )
+    nav("_bot")
+
+
+# ───────────────────────── Lista ─────────────────────────
+with tab_lista:
+    mostrar_albumes(f, "", (S.get("o_campo"), S.get("o_dir")))
+
+# ───────────────────────── Listas guardadas ─────────────────────────
+ETQ = {"f_texto": "Texto", "f_genero": "Género", "f_decada": "Década", "f_idioma": "Idioma", "f_rango": "Rango", "f_artista": "Artista",
+       "f_bold_alb": "Álbum bolded", "f_bold_art": "Artista bolded", "f_inic": "Artista iniciado", "f_anio": "Año",
+       "f_rating": "Rating", "f_min": "Minutos", "f_nr": "Mín. ratings"}
+
+
+def resumen_filtros(L):
+    out = []
+    for k, val in L["filtros"].items():
+        if isinstance(val, list) and k in ("f_anio", "f_rating", "f_min"):
+            out.append(f"{ETQ[k]}: {val[0]}–{val[1]}")
+        elif isinstance(val, list):
+            out.append(f"{ETQ[k]}: {', '.join(map(str, val))}")
+        else:
+            out.append(f"{ETQ[k]}: {val}")
+    return " · ".join(out)
+
+
+def de_lista(L):
+    return lambda k: L["filtros"].get(k, DEFAULTS[k])
+
+
+with tab_listas:
+    listas = _est["listas"]
+    if not listas:
+        st.info("Aún no tienes listas. Elige filtros en «🔎 Filtros y orden» (por ejemplo idioma, años y género) y pulsa «Guardar como lista».")
     else:
-        nav("_top")
-        ini = (S["pagina"] - 1) * POR_PAGINA
-        for r in f.iloc[ini : ini + POR_PAGINA].itertuples():
-            with st.container(border=True):
-                tarjeta(r)
-                st.button(
-                    "↩️ Quitar de escuchados" if r.escuchado else "✅ Marcar como escuchado",
-                    key=f"b{r.id}",
-                    on_click=alternar,
-                    args=(r.id,),
-                    type="secondary" if r.escuchado else "primary",
-                    width="stretch",
-                )
-        nav("_bot")
+        filas = []
+        for nom, L in listas.items():
+            sub = df[mascara(de_lista(L), ignorar_estado=True)]
+            filas.append({"Lista": nom, "Álbumes": len(sub), "Escuchados": int(sub["escuchado"].sum())})
+        res = pd.DataFrame(filas)
+        res["Avance"] = (res["Escuchados"] / res["Álbumes"].where(res["Álbumes"] > 0, 1) * 100).round(1)
+        st.dataframe(res, hide_index=True, width="stretch",
+                     column_config={"Avance": st.column_config.ProgressColumn("Avance", format="%.0f%%", min_value=0, max_value=100)})
+        nombre = st.selectbox("Abrir lista", sorted(listas), key="lista_abierta")
+        L = listas[nombre]
+        sub = df[mascara(de_lista(L), ignorar_estado=True)]
+        st.markdown(f"### {esc(nombre)}")
+        if L.get("descripcion"):
+            st.write(L["descripcion"])
+        st.caption("Filtros: " + resumen_filtros(L))
+        if len(sub):
+            st.progress(sub["escuchado"].mean(), text=f"{int(sub['escuchado'].sum())} de {len(sub)} escuchados")
+        with st.container(horizontal=True):
+            st.button("🎛️ Cargar en el panel de filtros", on_click=cargar_lista_en_panel, args=(nombre,))
+        with st.expander("🗑️ Eliminar esta lista"):
+            ok = st.checkbox("Sí, eliminar la lista (los álbumes no se borran)", key=f"conf_{nombre}")
+            st.button("Eliminar lista", on_click=eliminar_lista, args=(nombre,), disabled=not ok)
+        est_l = st.radio("Mostrar", ["Todos", "Por escuchar", "Escuchados"], horizontal=True, key="lista_estado")
+        if est_l == "Por escuchar":
+            sub = sub[~sub["escuchado"]]
+        elif est_l == "Escuchados":
+            sub = sub[sub["escuchado"]]
+        sub = ordenar(sub, *L.get("orden", ["Rating", "Descendente"]))
+        mostrar_albumes(sub, "L", (nombre, est_l))
 
 # ───────────────────────── Tops ─────────────────────────
 with tab_tops:
@@ -505,7 +689,7 @@ with tab_port:
                 unsafe_allow_html=True,
             )
             if r.editado:
-                o = ORIG[r.id]
+                o = original(r.id)
                 st.caption(f"Original en el Excel: {o['artista']} — {o['album']} ({o['anio']})")
             for k, valor in (("ea", r.artista), ("eb", r.album), ("ey", int(r.anio))):
                 if f"{k}{r.id}" not in st.session_state:
@@ -526,5 +710,171 @@ with tab_port:
                     st.button("🗑️ Quitar mi portada", key=f"q{r.id}", on_click=quitar_portada, args=(r.id,))
                 if r.editado:
                     st.button("↩️ Restaurar datos originales", key=f"r{r.id}", on_click=restaurar_original, args=(r.id,))
+            with st.expander("🗑️ Eliminar este álbum"):
+                if not CLAVE_ELIM:
+                    st.info("Para poder eliminar, agrega CLAVE_ELIMINAR (o APP_PASSWORD) en los Secrets de Streamlit.")
+                else:
+                    st.text_input("Contraseña", type="password", key=f"pw{r.id}")
+                    st.button("Eliminar", key=f"x{r.id}", on_click=eliminar_album, args=(r.id,))
+    with st.expander(f"🗑️ Papelera ({len(papelera)})"):
+        if papelera.empty:
+            st.caption("No hay álbumes eliminados.")
+        for r in papelera.head(30).itertuples():
+            st.markdown(f"**{esc(r.album)}** — {esc(r.artista)} ({r.anio})", unsafe_allow_html=True)
+            st.button("♻️ Restaurar", key=f"rs{r.id}", on_click=restaurar_eliminado, args=(r.id,))
     st.divider()
     st.download_button("⬇️ Lista de álbumes sin portada (CSV)", sin[["id", "artista", "album", "anio"]].to_csv(index=False).encode("utf-8"), "sin_portada.csv", "text/csv")
+
+
+# ───────────────────────── Agregar álbumes ─────────────────────────
+def _norm(x):
+    x = unicodedata.normalize("NFKD", str(x)).encode("ascii", "ignore").decode().lower()
+    x = re.sub(r"\(.*?\)|\[.*?\]", " ", x)
+    return re.sub(r"[^a-z0-9]+", " ", x).strip()
+
+
+def _sim(a, b):
+    return SequenceMatcher(None, _norm(a), _norm(b)).ratio()
+
+
+def buscar_portada(artista, album):
+    try:
+        for q in (f'artist:"{artista}" album:"{album}"', f"{artista} {album}"):
+            r = requests.get("https://api.deezer.com/search/album", params={"q": q.replace("'", " "), "limit": 8}, timeout=10)
+            r.raise_for_status()
+            mejor, ms = "", 0.0
+            for d in r.json().get("data", []):
+                sc = 0.65 * _sim(album, d.get("title", "")) + 0.35 * _sim(artista, d.get("artist", {}).get("name", ""))
+                if sc > ms and d.get("cover_medium"):
+                    mejor, ms = d["cover_medium"], sc
+            if ms >= 0.72:
+                return mejor
+    except Exception:
+        pass
+    return ""
+
+
+def agregar_albumes(registros, buscar):
+    """registros: lista de dicts con artista, album, anio (+ opcionales). Devuelve (agregados, duplicados)."""
+    ag = _est["agregados"]
+    vistos = {(_norm(a), _norm(b)) for a, b in zip(todos["artista"], todos["album"])}
+    nuevo_id = max([100000] + list(ag.keys())) + 1
+    n_ok, dup = 0, []
+    barra = st.progress(0.0, text="Agregando…") if buscar and len(registros) > 1 else None
+    for i, g in enumerate(registros, 1):
+        clave_dup = (_norm(g["artista"]), _norm(g["album"]))
+        if clave_dup in vistos:
+            dup.append(f"{g['artista']} — {g['album']}")
+            continue
+        vistos.add(clave_dup)
+        minutos = int(g.get("minutos") or 0)
+        portada = (g.get("portada") or "").strip()
+        if not portada and buscar:
+            portada = buscar_portada(g["artista"], g["album"])
+            time.sleep(0.12)
+        ag[nuevo_id] = {
+            "id": nuevo_id, "album": g["album"], "artista": g["artista"], "anio": int(g["anio"]),
+            "decada": decada_de(g["anio"]), "minutos": minutos, "rango": rango_de(minutos) if minutos else "Sin dato",
+            "idioma": (g.get("idioma") or "Sin dato"), "rating": float(g.get("rating") or 0.0),
+            "num_ratings": int(g.get("num_ratings") or 0), "genero": (g.get("genero") or "Sin dato"),
+            "bolded_artista": "NORMAL", "bolded_album": "NORMAL", "artista_iniciado": "NO INICIADO",
+            "escuchado_excel": False, "portada": portada,
+        }
+        nuevo_id += 1
+        n_ok += 1
+        if barra:
+            barra.progress(i / len(registros), text=f"Agregando {i} de {len(registros)}…")
+    guardar_estado(_est)
+    return n_ok, dup
+
+
+ALIAS = {
+    "artista": ["artista", "artist"], "album": ["album", "álbum", "album_name", "disco"], "anio": ["anio", "año", "year"],
+    "minutos": ["minutos", "minutes"], "genero": ["genero", "género", "genre"], "idioma": ["idioma", "language"],
+    "rating": ["rating", "rym_rating"], "num_ratings": ["num_ratings", "ratings"], "portada": ["portada", "cover"],
+}
+
+def procesar_csv(crudo, buscar):
+    """Devuelve (mensaje, es_error)."""
+    tabla = None
+    for cod in ("utf-8-sig", "latin-1"):
+        try:
+            tabla = pd.read_csv(io.BytesIO(crudo), sep=None, engine="python", encoding=cod, dtype=str, keep_default_na=False)
+            break
+        except Exception:
+            continue
+    if tabla is None:
+        return "No pude leer el archivo. Guárdalo como CSV y vuelve a intentarlo.", True
+    cols = {c.strip().lower(): c for c in tabla.columns}
+    mapa = {k: next((cols[a] for a in al if a in cols), None) for k, al in ALIAS.items()}
+    faltan = [k for k in ("artista", "album", "anio") if not mapa[k]]
+    if faltan:
+        return "Faltan columnas obligatorias: " + ", ".join(faltan), True
+    regs, malas = [], 0
+    for _, fila_c in tabla.iterrows():
+        g = {k: (fila_c[c].strip() if c else "") for k, c in mapa.items()}
+        anio_n = pd.to_numeric(g["anio"], errors="coerce")
+        if not g["artista"] or not g["album"] or pd.isna(anio_n) or not 1000 <= anio_n <= 2100:
+            malas += 1
+            continue
+        g["anio"] = int(anio_n)
+        for k, tipo in (("minutos", int), ("num_ratings", int), ("rating", float)):
+            n = pd.to_numeric(str(g[k]).replace(",", "."), errors="coerce")
+            g[k] = tipo(n) if not pd.isna(n) else 0
+        regs.append(g)
+    ok, dup = agregar_albumes(regs, buscar=buscar)
+    partes = [f"{ok} álbumes agregados"]
+    if dup:
+        partes.append(f"{len(dup)} ya existían")
+    if malas:
+        partes.append(f"{malas} filas inválidas (faltan datos o el año no es válido)")
+    return ". ".join(partes) + ".", False
+
+
+with tab_add:
+    if S.get("_msg_add"):
+        st.success(S.pop("_msg_add"))
+    st.markdown("**Agregar un álbum**")
+    with st.form("form_add", clear_on_submit=True):
+        c_artista = st.text_input("Artista *")
+        c_album = st.text_input("Álbum *")
+        c_anio = st.number_input("Año *", min_value=1000, max_value=2100, value=2000, step=1)
+        c_min = st.number_input("Minutos (0 si no sabes)", min_value=0, max_value=1000, value=0, step=1)
+        c_gen = st.selectbox("Género", opciones("genero"), index=None, accept_new_options=True, placeholder="Elige o escribe uno nuevo")
+        c_idi = st.selectbox("Idioma", opciones("idioma"), index=None, accept_new_options=True, placeholder="Elige o escribe uno nuevo")
+        c_rat = st.number_input("Rating (0 si no sabes)", min_value=0.0, max_value=5.0, value=0.0, step=0.01)
+        c_nr = st.number_input("Nº de ratings (0 si no sabes)", min_value=0, value=0, step=100)
+        c_por = st.text_input("Link de la portada (si lo dejas vacío, se busca sola)")
+        enviar = st.form_submit_button("➕ Agregar álbum", type="primary")
+    if enviar:
+        if not c_artista.strip() or not c_album.strip():
+            st.error("El artista y el álbum son obligatorios.")
+        elif c_por.strip() and not c_por.strip().lower().startswith("http"):
+            st.error("El link de la portada debe empezar con http.")
+        else:
+            ok, dup = agregar_albumes(
+                [{"artista": c_artista.strip(), "album": c_album.strip(), "anio": c_anio, "minutos": c_min, "genero": c_gen,
+                  "idioma": c_idi, "rating": c_rat, "num_ratings": c_nr, "portada": c_por}],
+                buscar=True,
+            )
+            if dup:
+                st.warning("Ese álbum ya existe en tu lista (o en la Papelera).")
+            else:
+                S["_msg_add"] = f"«{c_album.strip()}» agregado."
+                st.rerun()
+
+    st.divider()
+    st.markdown("**Agregar varios desde un CSV**")
+    st.caption("Columnas obligatorias: artista, album, anio. Opcionales: minutos, genero, idioma, rating, num_ratings, portada. "
+               "Sirve CSV separado por comas o punto y coma.")
+    plantilla = "artista,album,anio,minutos,genero,idioma,rating,num_ratings,portada\nPortishead,Dummy,1994,49,Trip hop,English,3.95,50000,\n"
+    st.download_button("⬇️ Descargar plantilla", plantilla.encode("utf-8"), "plantilla_albumes.csv", "text/csv")
+    subido = st.file_uploader("Archivo CSV", type=["csv"])
+    buscar_auto = st.checkbox("Buscar portadas automáticamente", value=True)
+    if subido is not None and st.button("➕ Agregar los álbumes del archivo", type="primary"):
+        msg, hay_error = procesar_csv(subido.getvalue(), buscar_auto)
+        if hay_error:
+            st.error(msg)
+        else:
+            S["_msg_add"] = msg
+            st.rerun()
