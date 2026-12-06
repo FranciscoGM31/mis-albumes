@@ -42,6 +42,13 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .tag.b{background:rgba(255,193,7,.18);color:#ffd54f}
 .tag.ini{background:rgba(160,120,255,.2);color:#c9b3ff}
 .tag.ok{background:#1ED760;color:#04210f}
+ .gr{display:grid}
+.gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:8px;background:#2a2e38}
+.gi img{width:100%;height:100%;object-fit:cover;display:block}
+.gi .ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:2rem;opacity:.5}
+.gi .ck{position:absolute;top:4px;right:4px;background:#1ED760;color:#04210f;border-radius:999px;font-size:.7rem;font-weight:800;padding:0 6px}
+.gi .nm{position:absolute;left:0;right:0;bottom:0;padding:16px 5px 4px;background:linear-gradient(transparent,rgba(0,0,0,.88));font-size:.65rem;line-height:1.15;color:#fff;font-weight:600}
+.gi .nm small{font-weight:400;opacity:.8}
 .fila{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:1px solid #262a33}
 .fila .n{width:28px;font-weight:800;text-align:right;color:#1ED760;flex:none}
 .fila img{width:52px;height:52px;border-radius:8px;object-fit:cover;flex:none;background:#2a2e38}
@@ -105,8 +112,8 @@ def leer_estado():
         st.stop()
 
 
-def guardar_estado(est):
-    contenido = json.dumps({
+def serializar(est):
+    return json.dumps({
         "escuchados": sorted(int(i) for i in est["escuchados"]),
         "quitados": sorted(int(i) for i in est["quitados"]),
         "portadas": {str(k): v for k, v in est["portadas"].items()},
@@ -115,21 +122,60 @@ def guardar_estado(est):
         "agregados": {str(k): v for k, v in est["agregados"].items()},
         "listas": est["listas"],
     })
-    try:
-        g = _gist()
-        if g:
-            gid, h = g
+
+
+def _escribir(contenido):
+    """Escribe en el Gist (o en un archivo local). Devuelve (ok, mensaje_de_error)."""
+    g = _gist()
+    if not g:
+        ARCHIVO_LOCAL.write_text(contenido, encoding="utf-8")
+        return True, ""
+    gid, h = g
+    r = None
+    for intento in range(3):
+        try:
             r = requests.patch(
                 f"https://api.github.com/gists/{gid}",
                 headers=h,
                 json={"files": {ARCHIVO_GIST: {"content": contenido}}},
-                timeout=15,
+                timeout=20,
             )
-            r.raise_for_status()
-        else:
-            ARCHIVO_LOCAL.write_text(contenido, encoding="utf-8")
-    except Exception as e:
-        st.toast(f"⚠️ No se pudo guardar: {e}", icon="⚠️")
+        except requests.RequestException as e:
+            return False, f"sin conexión con GitHub ({e.__class__.__name__})"
+        if r.status_code in (403, 429) and intento < 2:   # límite temporal: espera y reintenta
+            try:
+                espera = min(int(r.headers.get("Retry-After", 3)), 8)
+            except ValueError:
+                espera = 3
+            time.sleep(espera)
+            continue
+        break
+    if r.ok:
+        return True, ""
+    try:
+        msg = r.json().get("message", "")
+    except Exception:
+        msg = r.text[:150]
+    return False, f"{r.status_code}: {msg}"
+
+
+def guardar_estado(est):
+    S = st.session_state
+    contenido = serializar(est)
+    if S.get("_ultimo_guardado") == contenido and not S.get("_pendiente"):
+        return True
+    ok, err = _escribir(contenido)
+    S["_pendiente"] = not ok
+    S["_error_guardado"] = err
+    if ok:
+        S["_ultimo_guardado"] = contenido
+    else:
+        st.toast(f"⚠️ No se pudo guardar en GitHub — {err}", icon="⚠️")
+    return ok
+
+
+def reintentar_guardado():
+    guardar_estado(st.session_state["estado"])
 
 
 @st.cache_data
@@ -281,6 +327,13 @@ min_total, min_hechos = df["minutos"].sum(), df.loc[df["escuchado"], "minutos"].
 
 st.title("🎧 Mis álbumes")
 st.progress(hechos / total, text=f"{hechos} de {total} álbumes ({hechos / total:.1%})")
+if st.session_state.get("_pendiente"):
+    st.warning(
+        "⚠️ Tus últimos cambios todavía NO están guardados en GitHub "
+        f"({st.session_state.get('_error_guardado', '')}). Siguen en esta pantalla: no cierres ni recargues la página. "
+        "Espera uno o dos minutos y pulsa «Reintentar»."
+    )
+    st.button("🔄 Reintentar guardado", on_click=reintentar_guardado, type="primary")
 
 # ───────────────────────── Filtros ─────────────────────────
 DEFAULTS = {
@@ -451,6 +504,10 @@ def img(url):
     return f'<img src="{esc(url) if url else PLACEHOLDER}" loading="lazy" referrerpolicy="no-referrer" alt="">'
 
 
+def img_solo(url):
+    return f'<img src="{esc(url)}" loading="lazy" referrerpolicy="no-referrer" alt="">'
+
+
 def tarjeta(r):
     chips = (f'<span class="chip">⭐ {r.rating:.2f}</span><span class="chip">👥 {r.num_ratings:,}</span>'
              f'<span class="chip">⏱ {r.minutos} min</span>')
@@ -519,6 +576,42 @@ def mostrar_albumes(frame, pref, firma_extra=""):
     nav("_bot")
 
 
+def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra=""):
+    por_pag = cols * filas
+    firma = (len(frame), tuple(frame["id"].head(5)), firma_extra, cols, filas)
+    if S.get("_firmaG") != firma:
+        S["_firmaG"], S["paginaG"] = firma, 1
+    paginas = max(1, -(-len(frame) // por_pag))
+    S["paginaG"] = min(S.get("paginaG", 1), paginas)
+
+    def ir(delta):
+        S["paginaG"] = min(max(1, S["paginaG"] + delta), paginas)
+
+    def nav(sufijo):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.button("◀", key=f"prevG{sufijo}", on_click=ir, args=(-1,), disabled=S["paginaG"] <= 1)
+            st.markdown(f"**Pág. {S['paginaG']} / {paginas}** · {len(frame)} álbumes")
+            st.button("▶", key=f"nextG{sufijo}", on_click=ir, args=(1,), disabled=S["paginaG"] >= paginas)
+
+    if frame.empty:
+        st.info("Ningún álbum cumple esos filtros.")
+        return
+    nav("_top")
+    ini = (S["paginaG"] - 1) * por_pag
+    celdas = []
+    for r in frame.iloc[ini : ini + por_pag].itertuples():
+        interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
+        marca = '<span class="ck">✓</span>' if r.escuchado else ""
+        nom = f'<div class="nm">{esc(r.album)}<br><small>{esc(r.artista)}</small></div>' if nombres else ""
+        celdas.append(f'<div class="gi" title="{esc(r.artista)} — {esc(r.album)}">{interior}{marca}{nom}</div>')
+    st.markdown(
+        f"<style>.gr{{grid-template-columns:repeat({cols},1fr);gap:{gap}px}}</style>"
+        f'<div class="gr">{"".join(celdas)}</div>',
+        unsafe_allow_html=True,
+    )
+    nav("_bot")
+
+
 # ───────────────────────── Lista ─────────────────────────
 with tab_lista:
     mostrar_albumes(f, "", (S.get("o_campo"), S.get("o_dir")))
@@ -578,7 +671,16 @@ with tab_listas:
         elif est_l == "Escuchados":
             sub = sub[sub["escuchado"]]
         sub = ordenar(sub, *L.get("orden", ["Rating", "Descendente"]))
-        mostrar_albumes(sub, "L", (nombre, est_l))
+        vista = st.radio("Vista", ["Tarjetas", "Cuadrícula"], horizontal=True, key="lista_vista")
+        if vista == "Cuadrícula":
+            with st.expander("⚙️ Ajustes de la cuadrícula", expanded=True):
+                g_cols = st.slider("Ancho (portadas por fila)", 2, 8, 4, key="g_cols")
+                g_filas = st.slider("Alto (filas por página)", 1, 10, 4, key="g_filas")
+                g_gap = st.slider("Espacio entre portadas (px)", 0, 16, 6, key="g_gap")
+                g_nom = st.checkbox("Mostrar nombre sobre cada portada", key="g_nombres")
+            mostrar_grid(sub, g_cols, g_filas, g_gap, g_nom, (nombre, est_l))
+        else:
+            mostrar_albumes(sub, "L", (nombre, est_l))
 
 # ───────────────────────── Tops ─────────────────────────
 with tab_tops:
@@ -659,6 +761,7 @@ with tab_prog:
 
     st.divider()
     lista = df.loc[df["escuchado"], ["artista", "album", "anio", "rating"]].sort_values(["artista", "anio"])
+    st.download_button("⬇️ Respaldo completo (JSON)", serializar(_est).encode("utf-8"), "respaldo_albumes.json", "application/json")
     st.download_button("⬇️ Respaldo de escuchados (CSV)", lista.to_csv(index=False).encode("utf-8"), "escuchados.csv", "text/csv")
 
 
