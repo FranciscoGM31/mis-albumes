@@ -43,6 +43,7 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .tag.ini{background:rgba(160,120,255,.2);color:#c9b3ff}
 .tag.ok{background:#1ED760;color:#04210f}
  .gr{display:grid}
+.gra{display:grid}
 .gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:8px;background:#2a2e38}
 .gi img{width:100%;height:100%;object-fit:cover;display:block}
 .gi .ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:2rem;opacity:.5}
@@ -113,7 +114,7 @@ def leer_estado():
 
 
 def serializar(est):
-    return json.dumps({
+    return json.dumps(separators=(",", ":"), ensure_ascii=False, obj={
         "escuchados": sorted(int(i) for i in est["escuchados"]),
         "quitados": sorted(int(i) for i in est["quitados"]),
         "portadas": {str(k): v for k, v in est["portadas"].items()},
@@ -509,8 +510,13 @@ def img_solo(url):
 
 
 def tarjeta(r):
-    chips = (f'<span class="chip">⭐ {r.rating:.2f}</span><span class="chip">👥 {r.num_ratings:,}</span>'
-             f'<span class="chip">⏱ {r.minutos} min</span>')
+    chips = ""
+    if r.rating > 0:                       # sin rating (0) no se muestra el chip
+        chips += f'<span class="chip">⭐ {r.rating:.2f}</span>'
+    if r.num_ratings > 0:
+        chips += f'<span class="chip">👥 {r.num_ratings:,}</span>'
+    if r.minutos > 0:
+        chips += f'<span class="chip">⏱ {r.minutos} min</span>'
     tags = f'<span class="tag">{esc(r.genero)}</span><span class="tag">{esc(r.idioma)}</span><span class="tag">{esc(r.rango)}</span>'
     if r.bolded_album == "BOLDED":
         tags += '<span class="tag b">★ BOLDED</span>'
@@ -536,8 +542,8 @@ def fila(n, url, titulo, sub, valor):
     )
 
 
-tab_lista, tab_listas, tab_tops, tab_prog, tab_port, tab_add = st.tabs(
-    ["📋 Lista", "📚 Listas", "🏆 Tops", "📊 Progreso", "🛠️ Corregir", "➕ Agregar"]
+tab_lista, tab_listas, tab_art, tab_tops, tab_prog, tab_port, tab_add = st.tabs(
+    ["📋 Lista", "📚 Listas", "🎤 Artista", "🏆 Tops", "📊 Progreso", "🛠️ Corregir", "➕ Agregar"]
 )
 
 
@@ -700,13 +706,14 @@ with tab_tops:
         }
         met = st.selectbox("Métrica", list(METRICAS))
         col, asc, fmt = METRICAS[met]
-        top = f.sort_values([col, "rating"], ascending=[asc, False]).head(n)
+        base_top = f[f[col] > 0] if col in ("rating", "num_ratings", "minutos") else f   # ignora los que no tienen el dato
+        top = base_top.sort_values([col, "rating"], ascending=[asc, False]).head(n)
         for i, r in enumerate(top.itertuples(), 1):
             fila(i, r.portada, r.album, f"{r.artista} · {r.anio}" + (" · ✅" if r.escuchado else ""), fmt(r))
     else:
         g = f.groupby("artista").agg(
             albumes=("id", "count"),
-            rating=("rating", "mean"),
+            rating=("rating", lambda x: x[x > 0].mean()),
             ratings=("num_ratings", "sum"),
             escuchados=("escuchado", "sum"),
             portada_idx=("rating", "idxmax"),
@@ -721,7 +728,7 @@ with tab_tops:
         met = st.selectbox("Métrica", list(METRICAS_A))
         col, fmt = METRICAS_A[met]
         if col == "rating":
-            g = g[g["albumes"] >= 2]
+            g = g[(g["albumes"] >= 2) & g["rating"].notna()]
         top = g.sort_values([col, "albumes"], ascending=False).head(n)
         for i, r in enumerate(top.reset_index().itertuples(), 1):
             fila(i, r.portada, r.artista, f"{r.albumes} álbumes en la selección", fmt(r))
@@ -860,7 +867,9 @@ def buscar_portada(artista, album):
 def agregar_albumes(registros, buscar):
     """registros: lista de dicts con artista, album, anio (+ opcionales). Devuelve (agregados, duplicados)."""
     ag = _est["agregados"]
-    vistos = {(_norm(a), _norm(b)) for a, b in zip(todos["artista"], todos["album"])}
+    existentes = {(_norm(a), _norm(b)): i for a, b, i in zip(todos["artista"], todos["album"], todos["id"])}
+    vistos = set(existentes)
+    n_esc = 0
     nuevo_id = max([100000] + list(ag.keys())) + 1
     n_ok, dup = 0, []
     barra = st.progress(0.0, text="Agregando…") if buscar and len(registros) > 1 else None
@@ -868,6 +877,12 @@ def agregar_albumes(registros, buscar):
         clave_dup = (_norm(g["artista"]), _norm(g["album"]))
         if clave_dup in vistos:
             dup.append(f"{g['artista']} — {g['album']}")
+            if g.get("escuchado") and clave_dup in existentes:   # ya existía: solo se marca como escuchado
+                _id = existentes[clave_dup]
+                if _id not in escuchados_efectivos():
+                    _est["quitados"].discard(_id)
+                    _est["escuchados"].add(_id)
+                    n_esc += 1
             continue
         vistos.add(clave_dup)
         minutos = int(g.get("minutos") or 0)
@@ -883,18 +898,22 @@ def agregar_albumes(registros, buscar):
             "bolded_artista": "NORMAL", "bolded_album": "NORMAL", "artista_iniciado": "NO INICIADO",
             "escuchado_excel": False, "portada": portada,
         }
+        if g.get("escuchado"):
+            _est["escuchados"].add(nuevo_id)
+            n_esc += 1
         nuevo_id += 1
         n_ok += 1
         if barra:
             barra.progress(i / len(registros), text=f"Agregando {i} de {len(registros)}…")
     guardar_estado(_est)
-    return n_ok, dup
+    return n_ok, dup, n_esc
 
 
 ALIAS = {
     "artista": ["artista", "artist"], "album": ["album", "álbum", "album_name", "disco"], "anio": ["anio", "año", "year"],
     "minutos": ["minutos", "minutes"], "genero": ["genero", "género", "genre"], "idioma": ["idioma", "language"],
     "rating": ["rating", "rym_rating"], "num_ratings": ["num_ratings", "ratings"], "portada": ["portada", "cover"],
+    "estado": ["estado", "status"],
 }
 
 def procesar_csv(crudo, buscar):
@@ -921,12 +940,15 @@ def procesar_csv(crudo, buscar):
             malas += 1
             continue
         g["anio"] = int(anio_n)
+        g["escuchado"] = g["estado"].strip().lower().startswith("escuch")
         for k, tipo in (("minutos", int), ("num_ratings", int), ("rating", float)):
             n = pd.to_numeric(str(g[k]).replace(",", "."), errors="coerce")
             g[k] = tipo(n) if not pd.isna(n) else 0
         regs.append(g)
-    ok, dup = agregar_albumes(regs, buscar=buscar)
+    ok, dup, n_esc = agregar_albumes(regs, buscar=buscar)
     partes = [f"{ok} álbumes agregados"]
+    if n_esc:
+        partes.append(f"{n_esc} marcados como escuchados")
     if dup:
         partes.append(f"{len(dup)} ya existían")
     if malas:
@@ -948,6 +970,7 @@ with tab_add:
         c_rat = st.number_input("Rating (0 si no sabes)", min_value=0.0, max_value=5.0, value=0.0, step=0.01)
         c_nr = st.number_input("Nº de ratings (0 si no sabes)", min_value=0, value=0, step=100)
         c_por = st.text_input("Link de la portada (si lo dejas vacío, se busca sola)")
+        c_esc = st.checkbox("Ya lo escuché")
         enviar = st.form_submit_button("➕ Agregar álbum", type="primary")
     if enviar:
         if not c_artista.strip() or not c_album.strip():
@@ -955,8 +978,8 @@ with tab_add:
         elif c_por.strip() and not c_por.strip().lower().startswith("http"):
             st.error("El link de la portada debe empezar con http.")
         else:
-            ok, dup = agregar_albumes(
-                [{"artista": c_artista.strip(), "album": c_album.strip(), "anio": c_anio, "minutos": c_min, "genero": c_gen,
+            ok, dup, _ = agregar_albumes(
+                [{"escuchado": c_esc, "artista": c_artista.strip(), "album": c_album.strip(), "anio": c_anio, "minutos": c_min, "genero": c_gen,
                   "idioma": c_idi, "rating": c_rat, "num_ratings": c_nr, "portada": c_por}],
                 buscar=True,
             )
@@ -968,9 +991,10 @@ with tab_add:
 
     st.divider()
     st.markdown("**Agregar varios desde un CSV**")
-    st.caption("Columnas obligatorias: artista, album, anio. Opcionales: minutos, genero, idioma, rating, num_ratings, portada. "
+    st.caption("Columnas obligatorias: artista, album, anio. Opcionales: minutos, genero, idioma, rating, num_ratings, portada y estado "
+               "(escribe «Escuchado» para que entren ya marcados; si el álbum ya existe, solo se marca). "
                "Sirve CSV separado por comas o punto y coma.")
-    plantilla = "artista,album,anio,minutos,genero,idioma,rating,num_ratings,portada\nPortishead,Dummy,1994,49,Trip hop,English,3.95,50000,\n"
+    plantilla = "artista,album,anio,minutos,genero,idioma,rating,num_ratings,portada,estado\nPortishead,Dummy,1994,49,Trip hop,English,3.95,50000,,Escuchado\n"
     st.download_button("⬇️ Descargar plantilla", plantilla.encode("utf-8"), "plantilla_albumes.csv", "text/csv")
     subido = st.file_uploader("Archivo CSV", type=["csv"])
     buscar_auto = st.checkbox("Buscar portadas automáticamente", value=True)
@@ -981,3 +1005,68 @@ with tab_add:
         else:
             S["_msg_add"] = msg
             st.rerun()
+
+
+# ───────────────────────── Perfil de artista ─────────────────────────
+with tab_art:
+    conteo = df.groupby("artista").size()
+    nombres_art = sorted(conteo.index, key=lambda x: str(x).lower())
+    elegido = st.selectbox(
+        "Artista", nombres_art, index=None, key="a_sel",
+        format_func=lambda a: f"{a} ({conteo[a]})", placeholder="Busca un artista…",
+    )
+    if not elegido:
+        st.info("Elige un artista para ver su perfil: mosaico de portadas, sus álbumes, sus géneros y tu avance.")
+    else:
+        al = df[df["artista"] == elegido].sort_values(["anio", "album", "id"])
+        n_tot, n_hec = len(al), int(al["escuchado"].sum())
+        min_tot, min_hec = int(al["minutos"].sum()), int(al.loc[al["escuchado"], "minutos"].sum())
+        st.markdown(f"## 🎤 {esc(elegido)}")
+        estado_art = "🎤 ARTISTA INICIADO" if al["iniciado"].any() else "Aún no iniciado"
+        st.caption(f"{estado_art} · {n_tot} álbumes · {al['anio'].min()}–{al['anio'].max()}")
+        st.progress(n_hec / n_tot, text=f"Avance: {n_hec} de {n_tot} álbumes ({n_hec / n_tot:.0%})")
+        with st.container(horizontal=True):
+            st.metric("Escuchados", n_hec)
+            st.metric("Por escuchar", n_tot - n_hec)
+            if min_tot:
+                st.metric("Horas por escuchar", f"{(min_tot - min_hec) / 60:.1f}")
+            rates = al.loc[al["rating"] > 0, "rating"]
+            if len(rates):
+                st.metric("Rating promedio", f"{rates.mean():.2f}")
+
+        # géneros que hizo (con tu avance en cada uno)
+        gen = al.groupby("genero").agg(n=("id", "count"), h=("escuchado", "sum")).sort_values("n", ascending=False)
+        chips = "".join(f'<span class="tag">{esc(g)} · {int(r.h)}/{int(r.n)}</span>' for g, r in gen.iterrows())
+        st.markdown("**Géneros** (escuchados/álbumes)")
+        st.markdown(f"<div>{chips}</div>", unsafe_allow_html=True)
+
+        # mosaico
+        st.markdown("**Mosaico**")
+        cols_a = st.slider("Portadas por fila", 2, 6, 4, key="a_cols")
+        nom_a = st.checkbox("Mostrar nombre sobre cada portada", key="a_nombres")
+        celdas = []
+        for r in al.itertuples():
+            interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
+            marca = '<span class="ck">✓</span>' if r.escuchado else ""
+            nom = f'<div class="nm">{esc(r.album)}<br><small>{r.anio}</small></div>' if nom_a else ""
+            celdas.append(f'<div class="gi" title="{esc(r.album)} ({r.anio})">{interior}{marca}{nom}</div>')
+        st.markdown(
+            f"<style>.gra{{grid-template-columns:repeat({cols_a},1fr);gap:6px}}</style>"
+            f'<div class="gra">{"".join(celdas)}</div>',
+            unsafe_allow_html=True,
+        )
+
+        # sus álbumes
+        st.markdown("**Álbumes**")
+        ver = st.radio("Mostrar", ["Todos", "Por escuchar", "Escuchados"], horizontal=True, key="a_ver")
+        lista_a = al if ver == "Todos" else (al[~al["escuchado"]] if ver == "Por escuchar" else al[al["escuchado"]])
+        if lista_a.empty:
+            st.caption("Ningún álbum en esta vista.")
+        for r in lista_a.itertuples():
+            with st.container(border=True):
+                tarjeta(r)
+                st.button(
+                    "↩️ Quitar de escuchados" if r.escuchado else "✅ Marcar como escuchado",
+                    key=f"bA{r.id}", on_click=alternar, args=(r.id,),
+                    type="secondary" if r.escuchado else "primary", width="stretch",
+                )
