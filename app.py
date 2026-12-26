@@ -44,6 +44,7 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .tag.ok{background:#1ED760;color:#04210f}
  .gr{display:grid}
 .gra{display:grid}
+.grm{display:grid}
 .gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:8px;background:#2a2e38}
 .gi img{width:100%;height:100%;object-fit:cover;display:block}
 .gi .ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:2rem;opacity:.5}
@@ -542,8 +543,8 @@ def fila(n, url, titulo, sub, valor):
     )
 
 
-tab_lista, tab_listas, tab_art, tab_tops, tab_prog, tab_port, tab_add = st.tabs(
-    ["📋 Lista", "📚 Listas", "🎤 Artista", "🏆 Tops", "📊 Progreso", "🛠️ Corregir", "➕ Agregar"]
+tab_lista, tab_listas, tab_mos, tab_art, tab_tops, tab_prog, tab_port, tab_add = st.tabs(
+    ["📋 Lista", "📚 Listas", "🖼️ Mosaico", "🎤 Artista", "🏆 Tops", "📊 Progreso", "🛠️ Corregir", "➕ Agregar"]
 )
 
 
@@ -582,28 +583,29 @@ def mostrar_albumes(frame, pref, firma_extra=""):
     nav("_bot")
 
 
-def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra=""):
+def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", clase="gr"):
     por_pag = cols * filas
     firma = (len(frame), tuple(frame["id"].head(5)), firma_extra, cols, filas)
-    if S.get("_firmaG") != firma:
-        S["_firmaG"], S["paginaG"] = firma, 1
+    if S.get(f"_firma{pref}") != firma:
+        S[f"_firma{pref}"], S[f"pagina{pref}"] = firma, 1
     paginas = max(1, -(-len(frame) // por_pag))
-    S["paginaG"] = min(S.get("paginaG", 1), paginas)
+    S[f"pagina{pref}"] = min(S.get(f"pagina{pref}", 1), paginas)
 
     def ir(delta):
-        S["paginaG"] = min(max(1, S["paginaG"] + delta), paginas)
+        S[f"pagina{pref}"] = min(max(1, S[f"pagina{pref}"] + delta), paginas)
 
     def nav(sufijo):
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.button("◀", key=f"prevG{sufijo}", on_click=ir, args=(-1,), disabled=S["paginaG"] <= 1)
-            st.markdown(f"**Pág. {S['paginaG']} / {paginas}** · {len(frame)} álbumes")
-            st.button("▶", key=f"nextG{sufijo}", on_click=ir, args=(1,), disabled=S["paginaG"] >= paginas)
+            st.button("◀", key=f"prev{pref}{sufijo}", on_click=ir, args=(-1,), disabled=S[f"pagina{pref}"] <= 1)
+            st.markdown(f"**Pág. {S[f'pagina{pref}']} / {paginas}** · {len(frame)} álbumes")
+            st.button("▶", key=f"next{pref}{sufijo}", on_click=ir, args=(1,), disabled=S[f"pagina{pref}"] >= paginas)
 
     if frame.empty:
         st.info("Ningún álbum cumple esos filtros.")
         return
-    nav("_top")
-    ini = (S["paginaG"] - 1) * por_pag
+    if paginas > 1:
+        nav("_top")
+    ini = (S[f"pagina{pref}"] - 1) * por_pag
     celdas = []
     for r in frame.iloc[ini : ini + por_pag].itertuples():
         interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
@@ -611,8 +613,8 @@ def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra=""):
         nom = f'<div class="nm">{esc(r.album)}<br><small>{esc(r.artista)}</small></div>' if nombres else ""
         celdas.append(f'<div class="gi" title="{esc(r.artista)} — {esc(r.album)}">{interior}{marca}{nom}</div>')
     st.markdown(
-        f"<style>.gr{{grid-template-columns:repeat({cols},1fr);gap:{gap}px}}</style>"
-        f'<div class="gr">{"".join(celdas)}</div>',
+        f"<style>.{clase}{{grid-template-columns:repeat({cols},1fr);gap:{gap}px}}</style>"
+        f'<div class="{clase}">{"".join(celdas)}</div>',
         unsafe_allow_html=True,
     )
     nav("_bot")
@@ -1010,7 +1012,7 @@ with tab_add:
 # ───────────────────────── Perfil de artista ─────────────────────────
 with tab_art:
     conteo = df.groupby("artista").size()
-    nombres_art = sorted(conteo.index, key=lambda x: str(x).lower())
+    nombres_art = sorted(conteo.index, key=lambda x: (-int(conteo[x]), str(x).lower()))   # más álbumes primero
     elegido = st.selectbox(
         "Artista", nombres_art, index=None, key="a_sel",
         format_func=lambda a: f"{a} ({conteo[a]})", placeholder="Busca un artista…",
@@ -1070,3 +1072,23 @@ with tab_art:
                     key=f"bA{r.id}", on_click=alternar, args=(r.id,),
                     type="secondary" if r.escuchado else "primary", width="stretch",
                 )
+
+
+# ───────────────────────── Mosaico de TODOS los escuchados ─────────────────────────
+with tab_mos:
+    esc_df = df[df["escuchado"]]
+    st.markdown(f"**{len(esc_df)}** álbumes escuchados")
+    if esc_df.empty:
+        st.info("Aún no has marcado álbumes como escuchados.")
+    else:
+        with st.expander("⚙️ Ajustes del mosaico", expanded=False):
+            m_ord = st.selectbox("Ordenar por", list(ORDENES), index=list(ORDENES).index("Artista"), key="m_orden")
+            m_dir = st.radio("Dirección", ["Ascendente", "Descendente"], horizontal=True, key="m_dir")
+            m_cols = st.slider("Portadas por fila", 2, 10, 5, key="m_cols")
+            m_unica = st.checkbox("Mostrar todos en una sola página", key="m_unica")
+            m_filas = st.slider("Filas por página", 1, 15, 6, key="m_filas", disabled=m_unica)
+            m_gap = st.slider("Espacio entre portadas (px)", 0, 16, 4, key="m_gap")
+            m_nom = st.checkbox("Mostrar nombre sobre cada portada", key="m_nombres")
+        marco = ordenar(esc_df, m_ord, m_dir)
+        filas_ef = max(1, -(-len(marco) // m_cols)) if m_unica else m_filas
+        mostrar_grid(marco, m_cols, filas_ef, m_gap, m_nom, (m_ord, m_dir, m_unica), pref="M", clase="grm")
