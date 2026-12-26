@@ -45,7 +45,7 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
  .gr{display:grid}
 .gra{display:grid}
 .grm{display:grid}
-.gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:8px;background:#2a2e38}
+.gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:0;background:#2a2e38}
 .gi img{width:100%;height:100%;object-fit:cover;display:block}
 .gi .ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:2rem;opacity:.5}
 .gi .ck{position:absolute;top:4px;right:4px;background:#1ED760;color:#04210f;border-radius:999px;font-size:.7rem;font-weight:800;padding:0 6px}
@@ -583,7 +583,7 @@ def mostrar_albumes(frame, pref, firma_extra=""):
     nav("_bot")
 
 
-def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", clase="gr"):
+def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", clase="gr", check=True):
     por_pag = cols * filas
     firma = (len(frame), tuple(frame["id"].head(5)), firma_extra, cols, filas)
     if S.get(f"_firma{pref}") != firma:
@@ -609,7 +609,7 @@ def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", cla
     celdas = []
     for r in frame.iloc[ini : ini + por_pag].itertuples():
         interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
-        marca = '<span class="ck">✓</span>' if r.escuchado else ""
+        marca = '<span class="ck">✓</span>' if (check and r.escuchado) else ""
         nom = f'<div class="nm">{esc(r.album)}<br><small>{esc(r.artista)}</small></div>' if nombres else ""
         celdas.append(f'<div class="gi" title="{esc(r.artista)} — {esc(r.album)}">{interior}{marca}{nom}</div>')
     st.markdown(
@@ -686,7 +686,8 @@ with tab_listas:
                 g_filas = st.slider("Alto (filas por página)", 1, 10, 4, key="g_filas")
                 g_gap = st.slider("Espacio entre portadas (px)", 0, 16, 6, key="g_gap")
                 g_nom = st.checkbox("Mostrar nombre sobre cada portada", key="g_nombres")
-            mostrar_grid(sub, g_cols, g_filas, g_gap, g_nom, (nombre, est_l))
+                g_chk = st.checkbox("Mostrar ✓ verde en los escuchados", value=True, key="g_check")
+            mostrar_grid(sub, g_cols, g_filas, g_gap, g_nom, (nombre, est_l), check=g_chk)
         else:
             mostrar_albumes(sub, "L", (nombre, est_l))
 
@@ -1046,10 +1047,11 @@ with tab_art:
         st.markdown("**Mosaico**")
         cols_a = st.slider("Portadas por fila", 2, 6, 4, key="a_cols")
         nom_a = st.checkbox("Mostrar nombre sobre cada portada", key="a_nombres")
+        chk_a = st.checkbox("Mostrar ✓ verde en los escuchados", value=True, key="a_check")
         celdas = []
         for r in al.itertuples():
             interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
-            marca = '<span class="ck">✓</span>' if r.escuchado else ""
+            marca = '<span class="ck">✓</span>' if (chk_a and r.escuchado) else ""
             nom = f'<div class="nm">{esc(r.album)}<br><small>{r.anio}</small></div>' if nom_a else ""
             celdas.append(f'<div class="gi" title="{esc(r.album)} ({r.anio})">{interior}{marca}{nom}</div>')
         st.markdown(
@@ -1089,6 +1091,7 @@ with tab_mos:
             m_filas = st.slider("Filas por página", 1, 15, 6, key="m_filas", disabled=m_unica)
             m_gap = st.slider("Espacio entre portadas (px)", 0, 16, 4, key="m_gap")
             m_nom = st.checkbox("Mostrar nombre sobre cada portada", key="m_nombres")
+            m_chk = st.checkbox("Mostrar ✓ verde en los escuchados", value=True, key="m_check")
         marco = ordenar(esc_df, m_ord, m_dir)
         filas_ef = max(1, -(-len(marco) // m_cols)) if m_unica else m_filas
-        mostrar_grid(marco, m_cols, filas_ef, m_gap, m_nom, (m_ord, m_dir, m_unica), pref="M", clase="grm")
+        mostrar_grid(marco, m_cols, filas_ef, m_gap, m_nom, (m_ord, m_dir, m_unica), pref="M", clase="grm", check=m_chk)
