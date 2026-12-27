@@ -51,6 +51,8 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .gi .ck{position:absolute;top:4px;right:4px;background:#1ED760;color:#04210f;border-radius:999px;font-size:.7rem;font-weight:800;padding:0 6px}
 .gi .nm{position:absolute;left:0;right:0;bottom:0;padding:16px 5px 4px;background:linear-gradient(transparent,rgba(0,0,0,.88));font-size:.65rem;line-height:1.15;color:#fff;font-weight:600}
 .gi .nm small{font-weight:400;opacity:.8}
+.pin{text-align:center;font-size:2rem;letter-spacing:.5rem;min-height:3rem;margin:.4rem 0}
+[class*="st-key-kp_"] button{height:3.6rem;font-size:1.5rem;font-weight:700}
 .fila{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:1px solid #262a33}
 .fila .n{width:28px;font-weight:800;text-align:right;color:#1ED760;flex:none}
 .fila img{width:52px;height:52px;border-radius:8px;object-fit:cover;flex:none;background:#2a2e38}
@@ -74,15 +76,78 @@ def _secreto(nombre):
 
 CLAVE_ELIM = _secreto("CLAVE_ELIMINAR") or _secreto("APP_PASSWORD")
 clave = _secreto("APP_PASSWORD")
+
+
+@st.cache_resource
+def _control_intentos():
+    return {"fallos": 0, "bloqueado_hasta": 0.0}       # compartido entre todas las sesiones
+
+
+def verificar_pin(intento, secreto):
+    """(ok, mensaje). Tras 5 fallos seguidos bloquea 5 minutos para todos (frena adivinar claves numéricas)."""
+    c, ahora = _control_intentos(), time.time()
+    if ahora < c["bloqueado_hasta"]:
+        return False, f"Demasiados intentos fallidos. Espera unos {int((c['bloqueado_hasta'] - ahora) // 60) + 1} min."
+    if hmac.compare_digest(str(intento), str(secreto)):
+        c["fallos"] = 0
+        return True, ""
+    c["fallos"] += 1
+    if c["fallos"] >= 5:
+        c["fallos"], c["bloqueado_hasta"] = 0, ahora + 300
+        return False, "Clave incorrecta. Bloqueado 5 minutos."
+    return False, f"Clave incorrecta ({5 - c['fallos']} intentos restantes)."
+
+
+def teclado_pin(pref):
+    """Teclado numérico en pantalla (no abre el teclado del celular). Devuelve el PIN al pulsar OK; si no, None."""
+    S = st.session_state
+    k = f"pin_{pref}"
+    S.setdefault(k, "")
+
+    def add(d):
+        if len(S[k]) < 12:
+            S[k] += d
+
+    def borrar():
+        S[k] = S[k][:-1]
+
+    n = len(S[k])
+    puntos = " ".join(["●"] * n + ["○"] * max(0, 4 - n))
+    st.markdown(f'<div class="pin">{puntos}</div>', unsafe_allow_html=True)
+    for fila_t in (("1", "2", "3"), ("4", "5", "6"), ("7", "8", "9")):
+        with st.container(horizontal=True):
+            for d in fila_t:
+                st.button(d, key=f"kp_{pref}_{d}", on_click=add, args=(d,), width="stretch")
+    with st.container(horizontal=True):
+        st.button("⌫", key=f"kp_{pref}_del", on_click=borrar, width="stretch")
+        st.button("0", key=f"kp_{pref}_0", on_click=add, args=("0",), width="stretch")
+        ok = st.button("OK", key=f"kp_{pref}_ok", type="primary", width="stretch")
+    if ok:
+        pin, S[k] = S[k], ""
+        return pin
+    return None
+
+
+def pedir_clave(pref, secreto):
+    """Teclado numérico si la clave son solo dígitos; si tiene letras, caja de texto normal (para no dejarte fuera)."""
+    if str(secreto).isdigit():
+        return teclado_pin(pref)
+    txt = st.text_input("Clave", type="password", key=f"txt_{pref}")
+    if st.button("Entrar", key=f"txtok_{pref}", type="primary") and txt:
+        return txt
+    return None
+
+
 if clave and not st.session_state.get("autenticado"):
     st.title("🎧 Mis álbumes")
-    intento = st.text_input("Clave", type="password")
-    if intento:
-        if intento == clave:
+    st.caption("Ingresa tu clave")
+    _intento = pedir_clave("login", clave)
+    if _intento is not None:
+        _ok, _msg = verificar_pin(_intento, clave)
+        if _ok:
             st.session_state["autenticado"] = True
             st.rerun()
-        else:
-            st.error("Clave incorrecta")
+        st.error(_msg)
     st.stop()
 
 
@@ -241,15 +306,20 @@ def rango_de(minutos):
     return "Monumental"
 
 
-def eliminar_album(album_id):
+@st.dialog("🔒 Confirma con tu clave")
+def dialogo_eliminar(album_id, titulo):
     S = st.session_state
-    if not CLAVE_ELIM or not hmac.compare_digest(str(S.get(f"pw{album_id}", "")), str(CLAVE_ELIM)):
-        st.toast("Contraseña incorrecta", icon="🔒")
-        return
-    S["estado"]["eliminados"].add(album_id)
-    S.pop(f"pw{album_id}", None)
-    guardar_estado(S["estado"])
-    st.toast("Álbum eliminado (puedes recuperarlo en la Papelera)", icon="🗑️")
+    st.write(f"Vas a eliminar **{titulo}**. Podrás recuperarlo desde la Papelera.")
+    intento = pedir_clave(f"del{album_id}", CLAVE_ELIM)
+    if intento is not None:
+        ok, msg = verificar_pin(intento, CLAVE_ELIM)
+        if ok:
+            S["estado"]["eliminados"].add(album_id)
+            guardar_estado(S["estado"])
+            S["_toast"] = "Álbum eliminado (puedes recuperarlo en la Papelera)"
+            st.rerun()
+        else:
+            st.error(msg)
 
 
 def restaurar_eliminado(album_id):
@@ -328,6 +398,8 @@ total, hechos = len(df), int(df["escuchado"].sum())
 min_total, min_hechos = df["minutos"].sum(), df.loc[df["escuchado"], "minutos"].sum()
 
 st.title("🎧 Mis álbumes")
+if st.session_state.get("_toast"):
+    st.toast(st.session_state.pop("_toast"), icon="🗑️")
 st.progress(hechos / total, text=f"{hechos} de {total} álbumes ({hechos / total:.1%})")
 if st.session_state.get("_pendiente"):
     st.warning(
@@ -777,20 +849,29 @@ with tab_prog:
 
 # ───────────────────────── Corregir (portada, artista, álbum, año) ─────────────────────────
 with tab_port:
-    sin = df[df["portada"] == ""]
+    def clave_portada(u):
+        m = re.search(r"/images/cover/([0-9a-f]+)/", str(u))
+        return m.group(1) if m else str(u).split("?")[0]
+
+    df_k = df.assign(kp=df["portada"].map(lambda u: clave_portada(u) if u else ""))
+    sin = df_k[df_k["portada"] == ""]
+    repetidas = df_k[(df_k["kp"] != "") & df_k["kp"].duplicated(keep=False)]
+    comparte = {}
+    for _r in repetidas.itertuples():
+        comparte.setdefault(_r.kp, []).append((_r.id, f"{_r.artista} — {_r.album}"))
     st.markdown(
-        f"**{len(sin)}** álbumes sin portada de {len(df)} · {int(df['portada_manual'].sum())} portadas puestas a mano · "
-        f"{int(df['editado'].sum())} álbumes con datos corregidos"
+        f"**{len(sin)}** álbumes sin portada de {len(df)} · **{len(comparte)}** portadas repetidas ({len(repetidas)} álbumes) · "
+        f"{int(df['portada_manual'].sum())} puestas a mano · {int(df['editado'].sum())} álbumes con datos corregidos"
     )
     st.caption("Aquí puedes cambiar el artista, el álbum, el año y la portada. Para la portada: busca la imagen, copia su dirección "
                "(en el celular, mantén presionada la imagen → «Copiar dirección de la imagen») y pégala abajo.")
-    modo = st.radio("Mostrar", ["Solo sin portada", "Todos"], horizontal=True, key="p_modo")
+    modo = st.radio("Mostrar", ["Solo sin portada", "Portadas repetidas", "Todos"], horizontal=True, key="p_modo")
     q = st.text_input("Buscar artista o álbum", key="p_q")
-    lp = sin if modo.startswith("Solo") else df
+    lp = sin if modo.startswith("Solo") else (repetidas if modo.startswith("Portadas") else df_k)
     if q.strip():
         t = q.strip().lower()
         lp = lp[lp["artista"].str.lower().str.contains(t, regex=False) | lp["album"].str.lower().str.contains(t, regex=False)]
-    lp = lp.sort_values(["artista", "anio", "id"])
+    lp = lp.sort_values(["kp", "artista", "anio", "id"]) if modo.startswith("Portadas") else lp.sort_values(["artista", "anio", "id"])
     PP = 10
     paginas_p = max(1, -(-len(lp) // PP))
     pag = st.number_input("Página", 1, paginas_p, 1, key="p_pag") if paginas_p > 1 else 1
@@ -801,6 +882,9 @@ with tab_port:
                 f'<div class="a">{esc(r.artista)} · {r.anio}</div></div></div>',
                 unsafe_allow_html=True,
             )
+            otros = [t for i, t in comparte.get(r.kp, []) if i != r.id]
+            if otros:
+                st.caption("🔁 Comparte portada con: " + "; ".join(otros[:4]) + (f" (+{len(otros) - 4} más)" if len(otros) > 4 else ""))
             if r.editado:
                 o = original(r.id)
                 st.caption(f"Original en el Excel: {o['artista']} — {o['album']} ({o['anio']})")
@@ -823,12 +907,12 @@ with tab_port:
                     st.button("🗑️ Quitar mi portada", key=f"q{r.id}", on_click=quitar_portada, args=(r.id,))
                 if r.editado:
                     st.button("↩️ Restaurar datos originales", key=f"r{r.id}", on_click=restaurar_original, args=(r.id,))
-            with st.expander("🗑️ Eliminar este álbum"):
-                if not CLAVE_ELIM:
+            if not CLAVE_ELIM:
+                with st.expander("🗑️ Eliminar este álbum"):
                     st.info("Para poder eliminar, agrega CLAVE_ELIMINAR (o APP_PASSWORD) en los Secrets de Streamlit.")
-                else:
-                    st.text_input("Contraseña", type="password", key=f"pw{r.id}")
-                    st.button("Eliminar", key=f"x{r.id}", on_click=eliminar_album, args=(r.id,))
+            elif st.button("🗑️ Eliminar este álbum", key=f"x{r.id}"):
+                st.session_state[f"pin_del{r.id}"] = ""
+                dialogo_eliminar(r.id, f"{r.album} — {r.artista}")
     with st.expander(f"🗑️ Papelera ({len(papelera)})"):
         if papelera.empty:
             st.caption("No hay álbumes eliminados.")
