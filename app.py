@@ -43,6 +43,15 @@ h1{font-size:1.7rem!important;letter-spacing:-.5px}
 .tag.ini{background:rgba(160,120,255,.2);color:#c9b3ff}
 .tag.ok{background:#1ED760;color:#04210f}
  .gr{display:grid}
+.mk{position:absolute;top:4px;right:4px;display:flex;gap:3px;z-index:1}
+.mk span{border-radius:999px;font-size:.72rem;font-weight:800;padding:0 6px;line-height:1.35}
+.mk .okc{background:#1ED760;color:#04210f}
+.mk .fvt{background:#ffd54f;color:#3a2a00}
+.gi.fav{box-shadow:0 0 14px 3px rgba(255,213,79,.75);filter:brightness(1.12) saturate(1.08)}
+[class*="st-key-igc_"]{position:relative;gap:0!important}
+[class*="st-key-igc_"] [data-testid="stElementContainer"]{margin:0!important}
+[class*="st-key-igb_"]{position:absolute!important;inset:0;z-index:3;width:100%!important;height:100%!important}
+[class*="st-key-igb_"] [data-testid="stButton"],[class*="st-key-igb_"] button{width:100%!important;height:100%!important;opacity:0;min-height:0!important}
 .gra{display:grid}
 .grm{display:grid}
 .gi{position:relative;aspect-ratio:1/1;overflow:hidden;border-radius:0;background:#2a2e38}
@@ -186,6 +195,7 @@ def serializar(est):
         "portadas": {str(k): v for k, v in est["portadas"].items()},
         "ediciones": {str(k): v for k, v in est["ediciones"].items()},
         "eliminados": sorted(int(i) for i in est["eliminados"]),
+        "favoritos": sorted(int(i) for i in est["favoritos"]),
         "agregados": {str(k): v for k, v in est["agregados"].items()},
         "listas": est["listas"],
     })
@@ -230,12 +240,14 @@ def guardar_estado(est):
     S = st.session_state
     contenido = serializar(est)
     if S.get("_ultimo_guardado") == contenido and not S.get("_pendiente"):
+        S["_sucio"] = False
         return True
     ok, err = _escribir(contenido)
     S["_pendiente"] = not ok
     S["_error_guardado"] = err
     if ok:
         S["_ultimo_guardado"] = contenido
+        S["_sucio"], S["_ult_guardado_t"] = False, time.time()
     else:
         st.toast(f"⚠️ No se pudo guardar en GitHub — {err}", icon="⚠️")
     return ok
@@ -260,6 +272,7 @@ if "estado" not in st.session_state:
         "portadas": {int(k): v for k, v in g.get("portadas", {}).items()},
         "ediciones": {int(k): v for k, v in g.get("ediciones", {}).items()},
         "eliminados": set(int(i) for i in g.get("eliminados", [])),
+        "favoritos": set(int(i) for i in g.get("favoritos", [])),
         "agregados": {int(k): v for k, v in g.get("agregados", {}).items()},
         "listas": g.get("listas", {}),
     }
@@ -277,20 +290,42 @@ def alternar(album_id):
     if album_id in escuchados_efectivos():
         e["escuchados"].discard(album_id)
         e["quitados"].add(album_id)
+        e["favoritos"].discard(album_id)          # solo los escuchados pueden ser favoritos
     else:
         e["quitados"].discard(album_id)
         e["escuchados"].add(album_id)
     guardar_estado(e)
 
 
-ORIG_BASE = base.set_index("id")[["artista", "album", "anio"]].to_dict("index")   # valores originales del Excel
+def alternar_fav(album_id):
+    """Marca/quita favorito (solo álbumes escuchados). Guarda en GitHub como mucho cada ~10 s para no chocar con su límite."""
+    S = st.session_state
+    if album_id not in escuchados_efectivos():
+        return
+    S["estado"]["favoritos"].symmetric_difference_update({album_id})
+    S["_sucio"] = True
+    if time.time() - S.get("_ult_guardado_t", 0) > 10:
+        guardar_estado(S["estado"])
+
+
+def guardar_ahora():
+    guardar_estado(st.session_state["estado"])
+
+
+def aplicar_favoritos_multi(ids_validos):
+    S = st.session_state
+    S["estado"]["favoritos"] = set(S.get("m_favsel", [])) & set(ids_validos)
+    guardar_estado(S["estado"])
+
+
+ORIG_BASE = base.set_index("id")[["artista", "album", "anio", "idioma"]].to_dict("index")   # valores originales del Excel
 
 
 def original(album_id):
     ag = st.session_state["estado"]["agregados"]
     if album_id in ag:
         r = ag[album_id]
-        return {"artista": r["artista"], "album": r["album"], "anio": int(r["anio"])}
+        return {"artista": r["artista"], "album": r["album"], "anio": int(r["anio"]), "idioma": r.get("idioma", "")}
     return ORIG_BASE[album_id]
 
 
@@ -332,6 +367,7 @@ def guardar_correccion(album_id):
     est = S["estado"]
     artista, album = S[f"ea{album_id}"].strip(), S[f"eb{album_id}"].strip()
     anio = int(S[f"ey{album_id}"])
+    idioma = str(S.get(f"ei{album_id}") or "").strip() or original(album_id)["idioma"]
     url = S.get(f"u{album_id}", "").strip()
     if not artista or not album:
         st.toast("El artista y el álbum no pueden quedar vacíos", icon="⚠️")
@@ -339,7 +375,7 @@ def guardar_correccion(album_id):
     if url and not url.lower().startswith("http"):
         st.toast("El link de la portada debe empezar con http", icon="⚠️")
         return
-    nuevo = {"artista": artista, "album": album, "anio": anio}
+    nuevo = {"artista": artista, "album": album, "anio": anio, "idioma": idioma}
     if nuevo == original(album_id):
         est["ediciones"].pop(album_id, None)
     else:
@@ -364,6 +400,7 @@ def restaurar_original(album_id):
     S["estado"]["ediciones"].pop(album_id, None)
     o = original(album_id)
     S[f"ea{album_id}"], S[f"eb{album_id}"], S[f"ey{album_id}"] = o["artista"], o["album"], int(o["anio"])
+    S[f"ei{album_id}"] = o["idioma"]
     S.pop("f_anio", None)
     guardar_estado(S["estado"])
 
@@ -385,6 +422,7 @@ _ed = todos["id"].isin(_est["ediciones"].keys())
 todos.loc[_ed, "decada"] = todos.loc[_ed, "anio"].map(decada_de)
 todos["editado"] = _ed
 todos["escuchado"] = todos["id"].isin(escuchados_efectivos())
+todos["fav"] = todos["id"].isin(_est["favoritos"]) & todos["escuchado"]
 _man = _est["portadas"]
 todos["portada_manual"] = todos["id"].isin(_man.keys())
 todos["portada"] = [_man.get(i) or p for i, p in zip(todos["id"], todos["portada"])]
@@ -397,6 +435,8 @@ df["iniciado"] = (df["artista_iniciado"] == "INICIADO") | df["artista"].isin(con
 total, hechos = len(df), int(df["escuchado"].sum())
 min_total, min_hechos = df["minutos"].sum(), df.loc[df["escuchado"], "minutos"].sum()
 
+if st.session_state.get("_sucio") and time.time() - st.session_state.get("_ult_guardado_t", 0) > 10:
+    guardar_estado(st.session_state["estado"])
 st.title("🎧 Mis álbumes")
 if st.session_state.get("_toast"):
     st.toast(st.session_state.pop("_toast"), icon="🗑️")
@@ -582,6 +622,24 @@ def img_solo(url):
     return f'<img src="{esc(url)}" loading="lazy" referrerpolicy="no-referrer" alt="">'
 
 
+def tile_html(r, nombres, check, favs=None, estrella=False, brillo=False):
+    interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
+    nom = f'<div class="nm">{esc(r.album)}<br><small>{esc(r.artista)}</small></div>' if nombres else ""
+    if favs is None:                                   # mosaicos sin favoritos (Listas, Artista)
+        marca = '<span class="ck">✓</span>' if (check and r.escuchado) else ""
+        clase_gi = "gi"
+    else:
+        es_f = r.id in favs
+        partes = ""
+        if check and r.escuchado:
+            partes += '<span class="okc">✓</span>'
+        if estrella and es_f:
+            partes += '<span class="fvt">★</span>'
+        marca = f'<div class="mk">{partes}</div>' if partes else ""
+        clase_gi = "gi fav" if (brillo and es_f) else "gi"
+    return f'<div class="{clase_gi}" title="{esc(r.artista)} — {esc(r.album)}">{interior}{marca}{nom}</div>'
+
+
 def tarjeta(r):
     chips = ""
     if r.rating > 0:                       # sin rating (0) no se muestra el chip
@@ -655,7 +713,8 @@ def mostrar_albumes(frame, pref, firma_extra=""):
     nav("_bot")
 
 
-def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", clase="gr", check=True):
+def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", clase="gr", check=True,
+                 favs=None, estrella=False, brillo=False, interactivo=False):
     por_pag = cols * filas
     firma = (len(frame), tuple(frame["id"].head(5)), firma_extra, cols, filas)
     if S.get(f"_firma{pref}") != firma:
@@ -678,17 +737,24 @@ def mostrar_grid(frame, cols, filas, gap, nombres, firma_extra="", pref="G", cla
     if paginas > 1:
         nav("_top")
     ini = (S[f"pagina{pref}"] - 1) * por_pag
-    celdas = []
-    for r in frame.iloc[ini : ini + por_pag].itertuples():
-        interior = img_solo(r.portada) if r.portada else '<div class="ph">🎵</div>'
-        marca = '<span class="ck">✓</span>' if (check and r.escuchado) else ""
-        nom = f'<div class="nm">{esc(r.album)}<br><small>{esc(r.artista)}</small></div>' if nombres else ""
-        celdas.append(f'<div class="gi" title="{esc(r.artista)} — {esc(r.album)}">{interior}{marca}{nom}</div>')
-    st.markdown(
-        f"<style>.{clase}{{grid-template-columns:repeat({cols},1fr);gap:{gap}px}}</style>"
-        f'<div class="{clase}">{"".join(celdas)}</div>',
-        unsafe_allow_html=True,
-    )
+    pagina = frame.iloc[ini : ini + por_pag]
+    if interactivo:     # cada portada lleva un botón invisible encima: un toque = favorito
+        st.markdown(
+            f"<style>.st-key-ig_{pref}{{display:grid!important;grid-template-columns:repeat({cols},1fr)!important;gap:{gap}px!important}}</style>",
+            unsafe_allow_html=True,
+        )
+        with st.container(key=f"ig_{pref}"):
+            for r in pagina.itertuples():
+                with st.container(key=f"igc_{pref}_{r.id}"):
+                    st.markdown(tile_html(r, nombres, check, favs, estrella, brillo), unsafe_allow_html=True)
+                    st.button("☆", key=f"igb_{pref}_{r.id}", on_click=alternar_fav, args=(int(r.id),))
+    else:
+        celdas = [tile_html(r, nombres, check, favs, estrella, brillo) for r in pagina.itertuples()]
+        st.markdown(
+            f"<style>.{clase}{{grid-template-columns:repeat({cols},1fr);gap:{gap}px}}</style>"
+            f'<div class="{clase}">{"".join(celdas)}</div>',
+            unsafe_allow_html=True,
+        )
     nav("_bot")
 
 
@@ -863,7 +929,7 @@ with tab_port:
         f"**{len(sin)}** álbumes sin portada de {len(df)} · **{len(comparte)}** portadas repetidas ({len(repetidas)} álbumes) · "
         f"{int(df['portada_manual'].sum())} puestas a mano · {int(df['editado'].sum())} álbumes con datos corregidos"
     )
-    st.caption("Aquí puedes cambiar el artista, el álbum, el año y la portada. Para la portada: busca la imagen, copia su dirección "
+    st.caption("Aquí puedes cambiar el artista, el álbum, el año, el idioma y la portada. Para la portada: busca la imagen, copia su dirección "
                "(en el celular, mantén presionada la imagen → «Copiar dirección de la imagen») y pégala abajo.")
     modo = st.radio("Mostrar", ["Solo sin portada", "Portadas repetidas", "Todos"], horizontal=True, key="p_modo")
     q = st.text_input("Buscar artista o álbum", key="p_q")
@@ -888,12 +954,13 @@ with tab_port:
             if r.editado:
                 o = original(r.id)
                 st.caption(f"Original en el Excel: {o['artista']} — {o['album']} ({o['anio']})")
-            for k, valor in (("ea", r.artista), ("eb", r.album), ("ey", int(r.anio))):
+            for k, valor in (("ea", r.artista), ("eb", r.album), ("ey", int(r.anio)), ("ei", r.idioma)):
                 if f"{k}{r.id}" not in st.session_state:
                     st.session_state[f"{k}{r.id}"] = valor
             st.text_input("Artista", key=f"ea{r.id}")
             st.text_input("Álbum", key=f"eb{r.id}")
             st.number_input("Año", min_value=1000, max_value=2100, step=1, key=f"ey{r.id}")
+            st.selectbox("Idioma", sorted(set(df["idioma"].dropna().unique()) | {r.idioma}), key=f"ei{r.id}", accept_new_options=True)
             st.link_button(
                 "🔍 Buscar portada en Google",
                 "https://www.google.com/search?tbm=isch&q=" + quote_plus(f"{r.artista} {r.album} album cover"),
@@ -1160,22 +1227,66 @@ with tab_art:
                 )
 
 
-# ───────────────────────── Mosaico de TODOS los escuchados ─────────────────────────
+# ───────────────────────── Mosaico de TODOS los escuchados (con favoritos) ─────────────────────────
+@st.fragment
+def vista_mosaico(esc_df, m_ord, m_dir, m_cols, m_unica, m_filas, m_gap, m_nom, m_chk, m_star, m_glow, m_tocar, m_fp):
+    favs = S["estado"]["favoritos"]                   # siempre el valor actual (se actualiza con cada toque)
+    ids_esc = set(int(i) for i in esc_df["id"])
+    n_esc, n_fav = len(esc_df), len(favs & ids_esc)
+    st.markdown(f"**{n_esc}** escuchados · ⭐ **{n_fav}** favoritos ({n_fav / n_esc:.1%})")
+    st.progress(n_fav / n_esc, text=f"{n_fav} de {n_esc} escuchados son favoritos")
+    ver = st.radio("Ver", ["Todos", "⭐ Solo favoritos", "Sin favorito"], horizontal=True, key="m_ver")
+    marco = esc_df
+    if ver.startswith("⭐"):
+        marco = marco[marco["id"].isin(favs)]
+    elif ver == "Sin favorito":
+        marco = marco[~marco["id"].isin(favs)]
+    marco = ordenar(marco, m_ord, m_dir)
+    if m_fp:
+        marco = marco.assign(_f=marco["id"].isin(favs)).sort_values("_f", ascending=False, kind="stable").drop(columns="_f")
+    filas_ef = max(1, -(-len(marco) // m_cols)) if m_unica else m_filas
+    interactivo = m_tocar and m_cols * filas_ef <= 80
+    if m_tocar and not interactivo:
+        st.caption("Para marcar favoritos con un toque usa páginas de hasta 80 portadas (menos filas por página).")
+    elif interactivo:
+        st.caption("Toca una portada para marcarla o quitarla de favoritos.")
+    mostrar_grid(marco, m_cols, filas_ef, m_gap, m_nom, (m_ord, m_dir, m_unica, ver, m_fp), pref="M", clase="grm", check=m_chk,
+                 favs=favs, estrella=m_star, brillo=m_glow, interactivo=interactivo)
+    if S.get("_sucio"):
+        st.caption("⭐ Cambios de favoritos aún sin guardar en GitHub (se guardan solos en unos segundos).")
+        st.button("💾 Guardar ahora", key="m_guardar", on_click=guardar_ahora)
+
+    with st.expander("📊 Favoritos por género, década, idioma…"):
+        dim = st.selectbox("Ver por", ["Género", "Década", "Idioma", "Duración (rango)"], key="m_dim")
+        col = {"Género": "genero", "Década": "decada", "Idioma": "idioma", "Duración (rango)": "rango"}[dim]
+        t = esc_df.assign(fav=esc_df["id"].isin(favs)).groupby(col).agg(Escuchados=("id", "count"), Favoritos=("fav", "sum")).reset_index()
+        t["% favoritos"] = (t["Favoritos"] / t["Escuchados"] * 100).round(1)
+        st.dataframe(t.sort_values("Escuchados", ascending=False).rename(columns={col: dim}), hide_index=True, width="stretch",
+                     column_config={"% favoritos": st.column_config.ProgressColumn("% favoritos", format="%.1f%%", min_value=0, max_value=100)})
+
+    with st.expander("⭐ Elegir favoritos desde una lista"):
+        etiquetas = {int(r.id): f"{r.artista} — {r.album} ({r.anio})" for r in esc_df.itertuples()}
+        S["m_favsel"] = sorted(favs & set(etiquetas), key=lambda i: etiquetas[i].lower())       # se mantiene al día con los toques
+        st.multiselect("Favoritos", sorted(etiquetas, key=lambda i: etiquetas[i].lower()), key="m_favsel",
+                       format_func=lambda i: etiquetas[i], on_change=aplicar_favoritos_multi, args=(list(etiquetas),))
+
+
 with tab_mos:
     esc_df = df[df["escuchado"]]
-    st.markdown(f"**{len(esc_df)}** álbumes escuchados")
     if esc_df.empty:
         st.info("Aún no has marcado álbumes como escuchados.")
     else:
         with st.expander("⚙️ Ajustes del mosaico", expanded=False):
             m_ord = st.selectbox("Ordenar por", list(ORDENES), index=list(ORDENES).index("Artista"), key="m_orden")
             m_dir = st.radio("Dirección", ["Ascendente", "Descendente"], horizontal=True, key="m_dir")
+            m_fp = st.checkbox("⭐ Favoritos primero", key="m_favprim")
             m_cols = st.slider("Portadas por fila", 2, 10, 5, key="m_cols")
             m_unica = st.checkbox("Mostrar todos en una sola página", key="m_unica")
             m_filas = st.slider("Filas por página", 1, 15, 6, key="m_filas", disabled=m_unica)
             m_gap = st.slider("Espacio entre portadas (px)", 0, 16, 4, key="m_gap")
             m_nom = st.checkbox("Mostrar nombre sobre cada portada", key="m_nombres")
             m_chk = st.checkbox("Mostrar ✓ verde en los escuchados", value=True, key="m_check")
-        marco = ordenar(esc_df, m_ord, m_dir)
-        filas_ef = max(1, -(-len(marco) // m_cols)) if m_unica else m_filas
-        mostrar_grid(marco, m_cols, filas_ef, m_gap, m_nom, (m_ord, m_dir, m_unica), pref="M", clase="grm", check=m_chk)
+            m_star = st.checkbox("Mostrar ★ en los favoritos", value=True, key="m_estrella")
+            m_glow = st.checkbox("Iluminar los favoritos", value=True, key="m_brillo")
+            m_tocar = st.checkbox("Tocar una portada = marcar/quitar favorito", value=True, key="m_tocar")
+        vista_mosaico(esc_df, m_ord, m_dir, m_cols, m_unica, m_filas, m_gap, m_nom, m_chk, m_star, m_glow, m_tocar, m_fp)
